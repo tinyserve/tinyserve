@@ -85,6 +85,7 @@ func writeCompose(path string, s state.State) error {
     command:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=` + s.Settings.ComposeProjectName + `_edge
       - --entrypoints.web.address=:80
       - --accesslog=true
     networks: [edge]

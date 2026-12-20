@@ -131,7 +131,37 @@ func composeIdentities(value any) any {
 	return value
 }
 
-// Pin resolved host paths in the execution document too. Preserve every other
+// Older generated files lack a provider network. Use Compose's resolved
+// name, not the logical key, so multi-network backends route via the edge.
+func defaultTraefikNetwork(doc, svc map[string]any) {
+	attached, _ := svc["networks"].(map[string]any)
+	if _, ok := attached["edge"]; !ok {
+		return
+	}
+	networks, _ := doc["networks"].(map[string]any)
+	edge, _ := networks["edge"].(map[string]any)
+	name, _ := edge["name"].(string)
+	if name == "" {
+		return
+	}
+	command, _ := svc["command"].([]any)
+	enabled := false
+	for _, arg := range command {
+		flag, _ := arg.(string)
+		key, _, _ := strings.Cut(strings.ToLower(flag), "=")
+		if key == "--providers.docker.network" {
+			return
+		}
+		if flag == "--providers.docker=true" {
+			enabled = true
+		}
+	}
+	if enabled {
+		svc["command"] = append(command, "--providers.docker.network="+name)
+	}
+}
+
+// Pin resolved host paths and default the generated proxy network. Preserve every other
 // field (including secret/environment escaping) without projecting through the
 // deliberately limited comparison structs.
 func pinComposeMounts(raw string) (string, error) {
@@ -156,11 +186,21 @@ func pinComposeMounts(raw string) (string, error) {
 		}
 	}
 	if services, ok := doc["services"].(map[string]any); ok {
-		for _, item := range services {
+		for name, item := range services {
 			svc, _ := item.(map[string]any)
+			if name == "traefik" {
+				defaultTraefikNetwork(doc, svc)
+			}
 			volumes, _ := svc["volumes"].([]any)
 			for _, item := range volumes {
 				v, _ := item.(map[string]any)
+				// This exact read-only bind is in the Docker VM, where
+				// macOS's /private/var alias does not identify the socket.
+				// Keep mountIdentity checks below for protected aliases.
+				const socket = "/var/run/docker.sock"
+				if name == "traefik" && v["source"] == socket && v["target"] == socket && v["read_only"] == true {
+					continue
+				}
 				if v["type"] == "bind" {
 					pin(v, "source")
 				}

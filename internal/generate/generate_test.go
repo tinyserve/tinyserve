@@ -10,6 +10,22 @@ import (
 	"tinyserve/internal/state"
 )
 
+func TestComposeTraefikEdgeNetwork(t *testing.T) {
+	var s state.State
+	s.Settings.ComposeProjectName = "alternate-project"
+	path := filepath.Join(t.TempDir(), "docker-compose.yml")
+	if err := writeCompose(path, s); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), "--providers.docker.network=") != 1 || !strings.Contains(string(data), "--providers.docker.network=alternate-project_edge\n") {
+		t.Fatal("missing unique project edge network flag")
+	}
+}
+
 func TestSanitizeName(t *testing.T) {
 	tests := []struct {
 		input    string
