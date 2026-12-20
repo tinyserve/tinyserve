@@ -46,6 +46,36 @@ func TestStandaloneAdoption(t *testing.T) {
 	if err := enrollStandalone(dir, strings.NewReader(config)); err != nil {
 		t.Fatal(err)
 	}
+	if err := standaloneStartup(dir); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(gen, "skip-autorecover-once")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if standaloneStartup(dir) == nil {
+		t.Fatal("lost barrier treated as acknowledgment")
+	}
+	put(marker, "")
+	if err := recordStandaloneAck(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := standaloneStartup(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(state, state+".unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if standaloneStartup(dir) == nil {
+		t.Fatal("missing registry accepted")
+	}
+	if err := os.Rename(state+".unavailable", state); err != nil {
+		t.Fatal(err)
+	}
+	put(marker, "")
 	stop, err := (&api.Handler{}).StartProtected(context.Background(), http.NewServeMux(), dir, func(held bool) error {
 		if !held {
 			t.Fatal("would save registry")

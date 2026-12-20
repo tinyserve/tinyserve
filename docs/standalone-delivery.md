@@ -43,7 +43,11 @@ credential, administrator service, automatic conversion, or reset command.
    authenticated `POST /webhook/deploy/keinemagie/status` on the webhook
    listener (404 for a valid unknown publication). Then run
    `tinyserved ack-install-handover` to restore filtered recovery on future
-   starts. Only `POST /webhook/deploy/keinemagie` submits work; there is no
+   starts. Preserve `km-delivery-handover.ack` beside the identity. Startup
+   requires the existing registry and a barrier or matching acknowledgment.
+   Whole-registry rollback includes protected entries and stays locked;
+   unrelated filtered deployments remain available.
+   Only `POST /webhook/deploy/keinemagie` submits work; there is no
    standalone URL, global deploy or synthetic initial receipt.
 
 Enrollment writes the baseline, adapter pin and token hash to a separate

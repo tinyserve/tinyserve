@@ -121,6 +121,9 @@ func serve(apiAddr string) error {
 		if dir, err := standaloneDataDir(); err != nil || dir != dataDir {
 			return fmt.Errorf("standalone requires the Homebrew user data directory")
 		}
+		if err := standaloneStartup(dataDir); err != nil {
+			return err
+		}
 	}
 	epoch, err := brewStartup(dataDir)
 	if err != nil {
@@ -456,6 +459,14 @@ func acknowledgeInstallHandover(ctx context.Context, generatedRoot, statusURL st
 		return err
 	}
 	defer dir.Close()
+	root := filepath.Dir(generatedRoot)
+	if present, err := api.StandalonePresent(root); err != nil {
+		return err
+	} else if present {
+		if err := recordStandaloneAck(root); err != nil {
+			return err
+		}
+	}
 	if err := os.Remove(marker); err != nil {
 		return err
 	}
