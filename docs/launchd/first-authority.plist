@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.tinyserve.daemon</string>
+	<key>UserName</key>
+	<string>tinyserve</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Keinemagie/tinyserved</string>
+		<string>first-launchd</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/Users/tinyserve</string>
+		<key>PATH</key>
+		<string>/Library/Keinemagie/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>DOCKER_CONTEXT</key>
+		<string>colima</string>
+		<key>TINYSERVE_KM_FIRST_AUTHORITY</key>
+		<string>1</string>
+		<key>TINYSERVE_FIRST_IDENTITY</key>
+		<string>REPLACE_WITH_STATE_INODE:QUEUE_INODE:ANCHOR_SHA256</string>
+	</dict>
+	<key>Sockets</key>
+	<dict>
+		<key>FirstAuthority</key>
+		<dict>
+			<key>SockType</key>
+			<string>stream</string>
+			<key>SockPassive</key>
+			<true/>
+			<key>SockPathName</key>
+			<string>/Library/Keinemagie/first-authority.sock</string>
+			<key>SockPathMode</key>
+			<integer>438</integer>
+		</dict>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>

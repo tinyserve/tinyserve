@@ -8,16 +8,20 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Runner struct {
+	exclusionMu      sync.RWMutex
+	excluded         map[string]bool
 	Workdir          string
-	useLegacyCompose bool
+	useLegacyCompose func() bool
 }
 
 // detectLegacyCompose checks if "docker compose" works, otherwise uses "docker-compose" binary
@@ -33,11 +37,12 @@ func detectLegacyCompose() bool {
 	return false
 }
 
-var useLegacyCompose = detectLegacyCompose()
+// No external commands during package init: verify launch custody first.
+var useLegacyCompose = sync.OnceValue(detectLegacyCompose)
 
 // ComposeCommand returns the compose command being used (for diagnostics)
 func ComposeCommand() string {
-	if useLegacyCompose {
+	if useLegacyCompose() {
 		return "docker-compose"
 	}
 	return "docker compose"
@@ -48,13 +53,11 @@ func NewRunner(workdir string) *Runner {
 }
 
 func (r *Runner) Up(ctx context.Context, extraArgs ...string) (string, error) {
-	args := append([]string{"compose", "up", "-d"}, extraArgs...)
-	return r.run(ctx, args...)
+	return r.managedMutation(ctx, "up", extraArgs)
 }
 
 func (r *Runner) Pull(ctx context.Context, services ...string) (string, error) {
-	args := append([]string{"compose", "pull"}, services...)
-	return r.run(ctx, args...)
+	return r.managedMutation(ctx, "pull", services)
 }
 
 func (r *Runner) PS(ctx context.Context) (string, error) {
@@ -143,6 +146,18 @@ func (r *Runner) InspectStartedAt(ctx context.Context, names []string) (map[stri
 // WaitHealthy polls container status until all target services are running and healthy.
 // If services is empty, it checks all services. Returns error on timeout or context cancellation.
 func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout time.Duration) error {
+	r.exclusionMu.RLock()
+	allExcluded := len(r.excluded) > 0
+	for _, excluded := range r.excluded {
+		if !excluded {
+			allExcluded = false
+			break
+		}
+	}
+	r.exclusionMu.RUnlock()
+	if len(services) == 0 && allExcluded {
+		return nil
+	}
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -164,7 +179,10 @@ func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout tim
 			allHealthy := true
 			for _, c := range containers {
 				svcName := strings.ToLower(c.Service)
-				if !checkAll && !targets[svcName] {
+				r.exclusionMu.RLock()
+				excluded := r.excluded[svcName]
+				r.exclusionMu.RUnlock()
+				if excluded || ProtectedService(svcName) || (!checkAll && !targets[svcName]) {
 					continue
 				}
 
@@ -216,12 +234,13 @@ func (r *Runner) LogsFollow(ctx context.Context, service string, tail int, w io.
 	composeArgs = append(composeArgs, service)
 
 	var cmd *exec.Cmd
-	if r.useLegacyCompose {
+	if r.useLegacyCompose() {
 		cmd = exec.CommandContext(ctx, "docker-compose", composeArgs...)
 	} else {
 		cmd = exec.CommandContext(ctx, "docker", append([]string{"compose"}, composeArgs...)...)
 	}
 	cmd.Dir = r.Workdir
+	cmd.Env = composeEnvironment()
 	cmd.Stdout = w
 	cmd.Stderr = w
 
@@ -237,7 +256,7 @@ func (r *Runner) run(ctx context.Context, args ...string) (string, error) {
 	var cmdDesc string
 
 	// Use docker-compose binary if docker compose subcommand isn't available
-	if len(args) > 0 && args[0] == "compose" && r.useLegacyCompose {
+	if len(args) > 0 && args[0] == "compose" && r.useLegacyCompose() {
 		cmd = exec.CommandContext(ctx, "docker-compose", args[1:]...)
 		cmdDesc = "docker-compose " + strings.Join(args[1:], " ")
 	} else {
@@ -246,13 +265,14 @@ func (r *Runner) run(ctx context.Context, args ...string) (string, error) {
 	}
 
 	cmd.Dir = r.Workdir
-	var out bytes.Buffer
+	cmd.Env = composeEnvironment()
+	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Stderr = &out
+	cmd.Stderr = &stderr
 
 	err := cmd.Run()
 	if err != nil {
-		output := strings.TrimSpace(out.String())
+		output := strings.TrimSpace(stderr.String())
 		if output != "" {
 			return output, fmt.Errorf("%s: %w\n%s", cmdDesc, err, output)
 		}
@@ -337,4 +357,25 @@ func PullImage(ctx context.Context, image string) error {
 		return fmt.Errorf("pull image %s: %w\n%s", image, err, out.String())
 	}
 	return nil
+}
+
+// Ambient Compose switches must not inject files, profiles, or orphan removal.
+func composeEnvironment() []string {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "COMPOSE_") {
+			env = append(env, e)
+		}
+	}
+	return env
+}
+
+// Excluded reports the exclusions from the last successful policy readback.
+func (r *Runner) Excluded(service string) bool {
+	if ProtectedService(service) {
+		return true
+	}
+	r.exclusionMu.RLock()
+	defer r.exclusionMu.RUnlock()
+	return r.excluded[service]
 }

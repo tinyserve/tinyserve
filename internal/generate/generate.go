@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"tinyserve/internal/state"
 )
@@ -26,8 +25,13 @@ type Output struct {
 // GenerateBaseFiles builds a staging directory with starter docker-compose and config files.
 // It is intentionally minimal so the apply/rollback flow can consume it later.
 func GenerateBaseFiles(ctx context.Context, s state.State, root string) (Output, error) {
-	ts := time.Now().UTC().Format("20060102-150405")
-	staging := filepath.Join(root, ".staging-"+ts)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return Output{}, err
+	}
+	staging, err := os.MkdirTemp(root, ".staging-")
+	if err != nil {
+		return Output{}, err
+	}
 
 	paths := []string{
 		staging,
@@ -293,6 +297,9 @@ func quoteList(items []string) string {
 }
 
 var nameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9-]+`)
+
+// ComposeServiceName is the service key written into generated Compose files.
+func ComposeServiceName(name string) string { return sanitizeName(name) }
 
 func sanitizeName(name string) string {
 	name = strings.TrimSpace(strings.ToLower(name))

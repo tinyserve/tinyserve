@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,9 +21,49 @@ import (
 	"tinyserve/webui"
 )
 
+func firstStartup(args []string) error {
+	if len(args) > 2 && (args[1] == "first-launchd" || args[1] == "check-first-install" || args[1] == "init-first-ledger") {
+		return fmt.Errorf("unexpected installation arguments")
+	}
+	launch := len(args) == 2 && args[1] == "first-launchd"
+	if launch != (os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "1") {
+		return fmt.Errorf("first authority requires protected launchd job and explicit opt-in")
+	}
+	if launch {
+		return checkFirstInstall(false)
+	}
+	return nil
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "init-first-ledger" {
+		if initializeFirstLedger() != nil {
+			log.Fatal("offline ledger initialization refused; inspect commissioning history before proceeding")
+		}
+		fmt.Println("empty ledger initialized offline; handover still required")
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "check-first-install" {
+		if err := checkFirstInstall(true); err != nil {
+			log.Fatalf("first installation refused: %v", err)
+		}
+		fmt.Println("first installation inputs checked; launchd activation not tested")
+		return
+	}
+	if err := firstStartup(os.Args); err != nil {
+		log.Fatalf("first installation refused: %v", err)
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "ack-install-handover":
+			home, err := os.UserHomeDir()
+			if err == nil {
+				err = acknowledgeInstallHandover(context.Background(), filepath.Join(home, "Library", "Application Support", "tinyserve", "generated"), "http://127.0.0.1:7070/status")
+			}
+			if err != nil {
+				log.Fatalf("acknowledge handover: %v", err)
+			}
+			return
 		case "version", "--version", "-v":
 			fmt.Println(version.String())
 			return
@@ -32,7 +74,8 @@ func main() {
 	}
 }
 
-func run() error {
+func run() error { return serve("127.0.0.1:7070") }
+func serve(apiAddr string) error {
 	log.Printf("starting %s", version.String())
 
 	// Set up signal handling for graceful shutdown
@@ -54,16 +97,12 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load state: %w", err)
 	}
-	if err := store.Save(ctx, initialState); err != nil {
-		return fmt.Errorf("init state: %w", err)
-	}
+
 	logRemoteHosts(initialState)
 
 	generatedRoot := filepath.Join(dataDir, "generated")
 	backupsDir := filepath.Join(dataDir, "backups")
 	cloudflaredDir := filepath.Join(dataDir, "cloudflared")
-
-	autoRecoverServices(ctx, generatedRoot)
 
 	browserAuth := api.NewBrowserAuthMiddleware(store)
 	handler := api.NewHandler(store, generatedRoot, backupsDir, filepath.Join(dataDir, "state.db"), cloudflaredDir)
@@ -73,7 +112,7 @@ func run() error {
 	mux.Handle("/", browserAuth.Wrap(webui.Handler()))
 
 	server := &http.Server{
-		Addr:    "127.0.0.1:7070",
+		Addr:    apiAddr,
 		Handler: withAccessLogs("api", handler.AccessLogs.API, mux),
 	}
 
@@ -96,23 +135,65 @@ func run() error {
 		Handler: withAccessLogs("webhook", handler.AccessLogs.Webhook, webhookMux),
 	}
 
+	defer server.Close()
+	defer uiServer.Close()
+	defer webhookServer.Close()
+
+	// Own all listeners before resuming durable work. In particular the
+	// adapter checks this instance's guard, never a previous daemon's port.
+	apiLn, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	defer apiLn.Close()
+	uiLn, err := net.Listen("tcp", uiServer.Addr)
+	if err != nil {
+		return err
+	}
+	defer uiLn.Close()
+	hookLn, err := net.Listen("tcp", webhookServer.Addr)
+	if err != nil {
+		return err
+	}
+	defer hookLn.Close()
+	stopProtected, err := handler.StartProtected(ctx, webhookMux, dataDir, func(held bool) error {
+		if !held {
+			if err := store.Save(ctx, initialState); err != nil {
+				return fmt.Errorf("init state: %w", err)
+			}
+		}
+		// Recovery uses managedCompose's filtered snapshot, never an unscoped Up.
+		return recoverOnStartup(ctx, generatedRoot)
+	})
+	if err != nil {
+		return fmt.Errorf("protected webhook: %w", err)
+	}
+	defer stopProtected()
+	if os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "1" {
+		if stop, err := activateFirst(handler); err != nil {
+			log.Printf("first authority unavailable: %v", err)
+		} else {
+			defer stop()
+		}
+	}
+
 	// Start servers in goroutines
 	errChan := make(chan error, 3)
 	go func() {
-		log.Printf("tinyserved listening on %s (state: %s)", server.Addr, filepath.Join(dataDir, "state.db"))
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("tinyserved listening on %s (state: %s)", apiLn.Addr(), filepath.Join(dataDir, "state.db"))
+		if err := server.Serve(apiLn); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
 	}()
 	go func() {
 		log.Printf("tinyserved ui listening on %s", uiServer.Addr)
-		if err := uiServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := uiServer.Serve(uiLn); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
 	}()
 	go func() {
 		log.Printf("tinyserved webhook listening on %s", webhookServer.Addr)
-		if err := webhookServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := webhookServer.Serve(hookLn); err != nil && err != http.ErrServerClosed {
 			errChan <- err
 		}
 	}()
@@ -265,4 +346,68 @@ func clientIP(r *http.Request) string {
 		return strings.TrimSpace(parts[0])
 	}
 	return r.RemoteAddr
+}
+
+// The installer owns this durable barrier. Startup never consumes it: a crash
+// before listen (or before health verification) must preserve retry protection.
+func recoverOnStartup(ctx context.Context, generatedRoot string) error {
+	marker := filepath.Join(generatedRoot, "skip-autorecover-once")
+	info, err := os.Lstat(marker)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid install handover marker")
+		}
+		log.Printf("auto-recover: install handover awaiting installer acknowledgement; automatic Up skipped")
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("read install handover marker: %w", err)
+	}
+	autoRecoverServices(ctx, generatedRoot)
+	return nil
+}
+
+// Called explicitly by the installer after the replacement daemon is serving.
+// Verify health and the compiled policy, then durably remove the barrier so
+// subsequent ordinary restarts resume guarded autorecovery.
+func acknowledgeInstallHandover(ctx context.Context, generatedRoot, statusURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("handover status unavailable: %w", err)
+	}
+	defer resp.Body.Close()
+	var status struct {
+		Status string `json:"status"`
+		Policy struct {
+			Service  string `json:"service"`
+			Mode     string `json:"mode"`
+			Version  string `json:"policy_version"`
+			Excluded bool   `json:"automatic_up_excluded"`
+		} `json:"lifecycle_exception"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&status) != nil || status.Status != "ok" || status.Policy.Service != docker.ManagedComposeService || status.Policy.Mode != "managedCompose" || status.Policy.Version != docker.LifecyclePolicyVersion || !status.Policy.Excluded {
+		return fmt.Errorf("handover requires healthy status and expected lifecycle policy")
+	}
+	marker := filepath.Join(generatedRoot, "skip-autorecover-once")
+	info, err := os.Lstat(marker)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("invalid install handover marker")
+	}
+	dir, err := os.Open(generatedRoot)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := os.Remove(marker); err != nil {
+		return err
+	}
+	return dir.Sync()
 }
