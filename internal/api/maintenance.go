@@ -134,6 +134,9 @@ func (q *protectedQueue) currentWindow(db windowReader) (string, error) {
 	if err != nil || !os.SameFile(ledger, q.ledgerInfo) {
 		return "", errors.New("protected ledger changed")
 	}
+	if q.standalone != nil {
+		return "", q.standalone.verify(q.root, db)
+	}
 	return q.files.readWindow(db, q.root+".identity")
 }
 

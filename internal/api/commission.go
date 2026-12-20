@@ -21,7 +21,18 @@ func InitializeProtectedLedger(dir string, consume func() error) error {
 func InitializeBrewEpoch(dir string, consume func() error) error {
 	return initializeLedger(dir, consume, 4)
 }
+
+const jobsSchema = ` CREATE TABLE jobs (
+ id INTEGER PRIMARY KEY, run INTEGER NOT NULL, attempt INTEGER NOT NULL,
+ payload TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL DEFAULT '',
+ due INTEGER NOT NULL DEFAULT 0, UNIQUE(payload));
+ CREATE UNIQUE INDEX admitted_run ON jobs(run,attempt) WHERE state NOT IN ('rejected','stale');
+`
+
 func initializeLedger(dir string, consume func() error, version int) error {
+	return createLedger(dir, consume, version, nil)
+}
+func createLedger(dir string, consume func() error, version int, config []byte) error {
 	parent, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -36,7 +47,7 @@ func initializeLedger(dir string, consume func() error, version int) error {
 	}
 	const base = "protected-keinemagie"
 	for _, name := range names {
-		if strings.HasPrefix(strings.ToLower(name), base) {
+		if strings.HasPrefix(strings.ToLower(name), base) || strings.HasPrefix(strings.ToLower(name), standaloneBase) {
 			return errors.New("protected history present")
 		}
 	}
@@ -44,6 +55,9 @@ func initializeLedger(dir string, consume func() error, version int) error {
 		return err
 	}
 	root := dir + "/" + base
+	if config != nil {
+		root = dir + "/" + standaloneBase
+	}
 	if err = os.Mkdir(root, 0700); err != nil {
 		return err
 	}
@@ -68,13 +82,22 @@ func initializeLedger(dir string, consume func() error, version int) error {
 		return err
 	}
 	defer db.Close()
-	_, err = db.Exec(fmt.Sprintf(`BEGIN IMMEDIATE;
- CREATE TABLE jobs (
- id INTEGER PRIMARY KEY, run INTEGER NOT NULL, attempt INTEGER NOT NULL,
- payload TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL DEFAULT '',
- due INTEGER NOT NULL DEFAULT 0, UNIQUE(payload));
- CREATE UNIQUE INDEX admitted_run ON jobs(run,attempt) WHERE state NOT IN ('rejected','stale');
- CREATE TABLE maintenance(slot INTEGER PRIMARY KEY CHECK(slot=1), active TEXT NOT NULL, identity TEXT NOT NULL,
+	var identity string
+	if config != nil {
+		_, err = db.Exec(`BEGIN IMMEDIATE;`+jobsSchema+`
+ CREATE TABLE standalone(slot INTEGER PRIMARY KEY CHECK(slot=1),nonce TEXT NOT NULL, config TEXT NOT NULL);
+ INSERT INTO standalone VALUES(1,lower(hex(randomblob(32))),?);
+ COMMIT;`, string(config))
+		if err != nil {
+			return err
+		}
+		identity, err = standaloneIdentity(root, db, config)
+		if err != nil {
+			return err
+		}
+	} else {
+		_, err = db.Exec(fmt.Sprintf(`BEGIN IMMEDIATE;
+`+jobsSchema+` CREATE TABLE maintenance(slot INTEGER PRIMARY KEY CHECK(slot=1), active TEXT NOT NULL, identity TEXT NOT NULL,
  first_id TEXT NOT NULL DEFAULT '', floor TEXT NOT NULL DEFAULT '', session TEXT NOT NULL DEFAULT '',
  incident TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT '', publication TEXT NOT NULL DEFAULT '');
  CREATE TABLE used_windows(id TEXT PRIMARY KEY NOT NULL);
@@ -82,12 +105,12 @@ func initializeLedger(dir string, consume func() error, version int) error {
  INSERT INTO maintenance(slot,active,identity) VALUES(1,'',lower(hex(randomblob(32))));
  PRAGMA user_version=%d;
  COMMIT;`, version))
-	if err != nil {
-		return err
-	}
-	var identity string
-	if err = db.QueryRow("SELECT identity FROM maintenance WHERE slot=1").Scan(&identity); err != nil {
-		return err
+		if err != nil {
+			return err
+		}
+		if err = db.QueryRow("SELECT identity FROM maintenance WHERE slot=1").Scan(&identity); err != nil {
+			return err
+		}
 	}
 	if err = db.Close(); err != nil {
 		return err

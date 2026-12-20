@@ -179,6 +179,11 @@ func (q *protectedQueue) floorBlocks(p publicationRequest) (bool, error) {
 // A fresh epoch never installs the first writer. Once confirmed and reconciled,
 // only the sealed recurring adapter may evaluate descendants of that writer.
 func (q *protectedQueue) admitPublication(p publicationRequest) (bool, *firstInstallation, error) {
+	if s := q.standalone; s != nil {
+		// A baseline is an exclusion, not a first publication or a success receipt.
+		// Ancestry and the current standalone writer are verified by the pinned adapter.
+		return !p.valid() || p.Source == s.config.Source || p.Image == s.config.Image, nil, nil
+	}
 	var floor, id, publication, phase string
 	if err := q.db.QueryRow(`SELECT floor,first_id,publication,phase FROM maintenance WHERE slot=1`).Scan(&floor, &id, &publication, &phase); err != nil {
 		return true, nil, err

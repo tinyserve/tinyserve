@@ -15,6 +15,7 @@ import (
 
 // Compiled policy: registry edits and old rollback bundles cannot remove it.
 const ManagedComposeService = "keinemagie"
+const StandaloneContainer = "km-standalone-backend-1"
 const LifecyclePolicyVersion = "keinemagie-managed-compose-v1"
 
 var ErrProtectedTarget = errors.New("managedCompose: target uses protected service or resources")
@@ -23,7 +24,8 @@ var ErrProtectedTarget = errors.New("managedCompose: target uses protected servi
 var mutationMu sync.Mutex
 
 func ProtectedService(name string) bool {
-	return strings.EqualFold(strings.TrimSpace(name), ManagedComposeService)
+	name = strings.TrimSpace(name)
+	return strings.EqualFold(name, ManagedComposeService) || strings.EqualFold(name, StandaloneContainer)
 }
 func CheckTargets(names []string) error {
 	for _, name := range names {
@@ -62,7 +64,8 @@ type composeConfig struct {
 }
 
 func protectedIdentity(s string) bool {
-	return strings.Contains(strings.ToLower(s), ManagedComposeService)
+	s = strings.ToLower(s)
+	return strings.Contains(s, ManagedComposeService) || strings.Contains(s, "km-standalone")
 }
 func mountIdentity(kind, source string) string {
 	if kind == "bind" {
@@ -250,6 +253,10 @@ func (r *Runner) managedMutation(ctx context.Context, operation string, requeste
 	if err != nil || json.Unmarshal(identities, &cfg) != nil || cfg.Name == "" || len(cfg.Services) == 0 {
 		return "", fmt.Errorf("managedCompose: invalid resolved config")
 	}
+	// Even without container_name, Compose can recreate a writer by project/service.
+	if strings.EqualFold(cfg.Name, "km-standalone") {
+		return "", ErrProtectedTarget
+	}
 	blocked := map[string]bool{}
 	mounts := []string{}
 	containers := map[string]bool{}
@@ -285,7 +292,11 @@ func (r *Runner) managedMutation(ctx context.Context, operation string, requeste
 	if err != nil {
 		return "", fmt.Errorf("managedCompose: protected container discovery failed")
 	}
-	for _, id := range strings.Fields(ids) {
+	standaloneIDs, err := r.run(ctx, "ps", "-a", "--filter", "name=^/"+StandaloneContainer+"$", "--format", "{{.ID}}")
+	if err != nil {
+		return "", fmt.Errorf("managedCompose: standalone container discovery failed")
+	}
+	for _, id := range strings.Fields(ids + "\n" + standaloneIDs) {
 		out, err := r.run(ctx, "inspect", "--format", `{"name":{{json .Name}},"mounts":{{json .Mounts}}}`, id)
 		if err != nil {
 			return "", fmt.Errorf("managedCompose: protected mount discovery failed")

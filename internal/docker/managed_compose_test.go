@@ -22,7 +22,7 @@ func config(t *testing.T, dir, raw string) {
 
 func TestRunnerExplicitProtected(t *testing.T) {
 	fake := testdocker.Setup(t)
-	for _, name := range []string{"keinemagie", "KeineMagie", "--force-recreate", " other"} {
+	for _, name := range []string{"keinemagie", "KeineMagie", "km-standalone-backend-1", "--force-recreate", " other"} {
 		for _, op := range []func(context.Context, ...string) (string, error){NewRunner(t.TempDir()).Up, NewRunner(t.TempDir()).Pull} {
 			if _, err := op(context.Background(), name); err == nil {
 				t.Fatalf("allowed %q", name)
@@ -57,6 +57,9 @@ func TestRunnerOldRollbackAndDependencies(t *testing.T) {
 		}
 	}
 	calls := testdocker.Calls(t, fake)
+	if !strings.Contains(calls, "name=^/km-standalone-backend-1$") {
+		t.Fatal("standalone mounts not discovered")
+	}
 	if !strings.Contains(calls, "up -d db other") || !strings.Contains(calls, "up -d other") || strings.Contains(calls, "--no-deps") {
 		t.Fatal(calls)
 	}
@@ -65,6 +68,9 @@ func TestRunnerOldRollbackAndDependencies(t *testing.T) {
 func TestRunnerAliasesAndFailClosed(t *testing.T) {
 	fake := testdocker.Setup(t)
 	cases := []string{
+		`{"name":"km-standalone","services":{"alias":{"image":"old"}}}`,
+		`{"name":"p","services":{"alias":{"container_name":"km-standalone-backend-1"}}}`,
+		`{"name":"p","services":{"alias":{"volumes":[{"type":"volume","source":"km-standalone_data"}]}}}`,
 		`{"name":"p","services":{"keinemagie":{"volumes":[{"type":"bind","source":"/data/opaque"}]},"alias":{"volumes":[{"type":"bind","source":"/data/opaque/sub"}]}}}`,
 		`{"name":"p","services":{"alias":{"container_name":"tinyserve-keinemagie-1"}}}`,
 		`{"name":"p","services":{"alias":{"volumes":[{"type":"volume","source":"alias"}] }},"volumes":{"alias":{"name":"keinemagie_data"}}}`,

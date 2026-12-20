@@ -32,7 +32,7 @@ func brewStartup(data string) (*api.BrewEpoch, error) {
 }
 
 func firstStartup(args []string) error {
-	if len(args) > 2 && (args[1] == "first-launchd" || args[1] == "check-first-install" || args[1] == "init-first-ledger" || args[1] == "enroll-keinemagie") {
+	if len(args) > 2 && (args[1] == "first-launchd" || args[1] == "check-first-install" || args[1] == "init-first-ledger" || args[1] == "enroll-keinemagie" || args[1] == standaloneCommand) {
 		return fmt.Errorf("unexpected installation arguments")
 	}
 	launch := len(args) == 2 && args[1] == "first-launchd"
@@ -46,6 +46,17 @@ func firstStartup(args []string) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == standaloneCommand {
+		dir, err := standaloneDataDir()
+		if err == nil {
+			err = enrollStandalone(dir, os.Stdin)
+		}
+		if err != nil {
+			log.Fatalf("standalone enrollment refused: %v", err)
+		}
+		fmt.Println("Standalone queue enrolled; keep the handover barrier through Homebrew daemon verification.")
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "enroll-keinemagie" {
 		if err := enrollHomebrew(); err != nil {
 			log.Fatal("offline KeineMagie enrollment refused; preserve evidence for independent review")
@@ -104,6 +115,13 @@ func serve(apiAddr string) error {
 		return err
 	}
 
+	if present, err := api.StandalonePresent(dataDir); err != nil {
+		return err
+	} else if present {
+		if dir, err := standaloneDataDir(); err != nil || dir != dataDir {
+			return fmt.Errorf("standalone requires the Homebrew user data directory")
+		}
+	}
 	epoch, err := brewStartup(dataDir)
 	if err != nil {
 		return err

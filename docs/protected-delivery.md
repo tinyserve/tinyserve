@@ -1,5 +1,9 @@
 # KeineMagie protected delivery — adapter v2 (disabled by default)
 
+For an **already running, independently verified** `km-standalone-backend-1`,
+use [standalone enrollment](standalone-delivery.md) instead of the managed
+installation instructions below. The same HTTP and flat adapter contract applies.
+
 For unconfigured Homebrew 0.1.24, see [new epoch enrollment](brew-epoch.md).
 This is not pre-queue commissioning or authorization for the first writer.
 

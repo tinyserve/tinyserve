@@ -22,6 +22,7 @@ import (
 // The lock covers startup recovery and the entire worker lifetime. Dispatch
 // intent is committed before exec; an orphaned child can never trigger replay.
 type protectedQueue struct {
+	standalone           *standaloneBinding
 	epoch                *BrewEpoch
 	files                firstFiles
 	root                 string
@@ -62,10 +63,16 @@ func CheckFirstEpoch(dir string, epoch *BrewEpoch) error {
 }
 
 func (files firstFiles) openBoundQueue(dir string, epoch *BrewEpoch) (*protectedQueue, func(), error) {
+	return files.openDeliveryQueue(dir, epoch, false)
+}
+func (files firstFiles) openDeliveryQueue(dir string, epoch *BrewEpoch, standalone bool) (*protectedQueue, func(), error) {
 	if epoch != nil && (epoch.Verify == nil || epoch.Verify() != nil) {
 		return nil, nil, errors.New("invalid enrollment seal")
 	}
 	root := filepath.Join(dir, "protected-keinemagie")
+	if standalone {
+		root = filepath.Join(dir, standaloneBase)
+	}
 	anchor := root + ".identity"
 	f, err := os.Lstat(anchor)
 	if err != nil || !f.Mode().IsRegular() || f.Size() != 64 || f.Sys().(*syscall.Stat_t).Nlink != 1 || f.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
@@ -96,7 +103,20 @@ func (files firstFiles) openBoundQueue(dir string, epoch *BrewEpoch) (*protected
 	}
 	db.SetMaxOpenConns(1)
 	cleanup := func() { db.Close(); lock.Close() }
-	if err = files.initMaintenance(db, anchor, epoch); err != nil {
+	var binding *standaloneBinding
+	if standalone {
+		binding = &standaloneBinding{}
+		err = db.QueryRow(`SELECT config FROM standalone WHERE slot=1 AND length(config)<=?`, maxMessage).Scan(&binding.raw)
+		if err == nil {
+			err = binding.verify(root, db)
+		}
+		if err == nil {
+			binding.config, err = parseStandalone(binding.raw)
+		}
+	} else {
+		err = files.initMaintenance(db, anchor, epoch)
+	}
+	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
@@ -141,7 +161,7 @@ func (files firstFiles) openBoundQueue(dir string, epoch *BrewEpoch) (*protected
 		cleanup()
 		return nil, nil, err
 	}
-	q := &protectedQueue{epoch: epoch, files: files, root: root, rootInfo: info, ledgerInfo: ledger, db: db, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+	q := &protectedQueue{standalone: binding, epoch: epoch, files: files, root: root, rootInfo: info, ledgerInfo: ledger, db: db, wake: make(chan struct{}, 1), changed: make(chan struct{})}
 	return q, sync.OnceFunc(cleanup), nil
 }
 func (q *protectedQueue) start(ctx context.Context, h *Handler, a adapter, cleanup func()) func() {
@@ -217,7 +237,17 @@ func (q *protectedQueue) step(ctx context.Context, h *Handler, a adapter) (bool,
 	if _, err = q.db.Exec(`UPDATE jobs SET state='running' WHERE id=?`, id); err != nil {
 		return false, err
 	}
+	if q.standalone != nil {
+		if _, err = q.currentWindow(q.db); err != nil {
+			return false, err
+		}
+	}
 	res := a.invoke(p, q.root, first)
+	if q.standalone != nil {
+		if _, err = q.currentWindow(q.db); err != nil {
+			return false, err
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	tx, err := q.db.Begin()
@@ -250,6 +280,11 @@ func (q *protectedQueue) lookup(p publicationRequest, submit bool) (deliveryResu
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var res deliveryResult
+	if q.standalone != nil && !submit {
+		if _, err := q.currentWindow(q.db); err != nil {
+			return deliveryResult{}, 503, nil
+		}
+	}
 	if q.failed || (!submit && q.epoch != nil && q.epoch.Verify() != nil) {
 		return deliveryResult{}, 503, nil
 	}

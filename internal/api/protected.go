@@ -38,9 +38,12 @@ type deliveryResult struct {
 	Generation string `json:"generation_sha256,omitempty"`
 }
 
-func (p publicationRequest) valid() bool {
+func validPublicationImage(image string) bool {
 	const prefix = "ghcr.io/ptmt/diktat-server@sha256:"
-	return p.Repository == "ptmt/KeineMagie" && p.Workflow == "Build server docker image" && sourceRE.MatchString(p.Source) && strings.HasPrefix(p.Image, prefix) && digestRE.MatchString(strings.TrimPrefix(p.Image, prefix)) && p.Run > 0 && p.Attempt > 0 && p.Service == "keinemagie" && p.Protocol == "managedCompose-v2"
+	return strings.HasPrefix(image, prefix) && digestRE.MatchString(strings.TrimPrefix(image, prefix))
+}
+func (p publicationRequest) valid() bool {
+	return p.Repository == "ptmt/KeineMagie" && p.Workflow == "Build server docker image" && sourceRE.MatchString(p.Source) && validPublicationImage(p.Image) && p.Run > 0 && p.Attempt > 0 && p.Service == "keinemagie" && p.Protocol == "managedCompose-v2"
 }
 
 // All wire objects are flat. Require the exact case-sensitive key set, even
@@ -165,6 +168,13 @@ func (h *Handler) RegisterProtected(ctx context.Context, m *http.ServeMux, dir s
 // StartProtected owns the ledger before optional startup mutations, worker
 // dispatch and serving. Even a disabled adapter must honor an existing hold.
 func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir string, startup func(held bool) error) (func(), error) {
+	present, err := StandalonePresent(dir)
+	if err != nil {
+		return nil, err
+	}
+	if present && (h.BrewEpoch != nil || standaloneEnvironment(dir) != nil) {
+		return nil, errStandalone
+	}
 	a := adapter{os.Getenv("TINYSERVE_KM_ADAPTER"), os.Getenv("TINYSERVE_KM_ADAPTER_SHA256"), os.Getenv("TINYSERVE_KM_TOKEN_SHA256")}
 	admin := os.Getenv("TINYSERVE_KM_MAINTENANCE_SHA256")
 	if e := h.BrewEpoch; e != nil {
@@ -182,7 +192,7 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 	}
 	// Plain Homebrew installations have no protected delivery ledger. Never
 	// initialize one implicitly or ignore an incomplete protected install.
-	if h.BrewEpoch == nil && a == (adapter{}) && admin == "" && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "" {
+	if !present && h.BrewEpoch == nil && a == (adapter{}) && admin == "" && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "" {
 		install := h.firstFiles.dir
 		if install == "" {
 			install = firstDir
@@ -201,9 +211,12 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 	// The system job owns the same queue, but only the ordinary Brew job
 	// runs recurring deliveries. Keep status and maintenance available.
 	firstOnly := h.BrewEpoch != nil && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "1"
-	q, stop, err := h.firstFiles.openBoundQueue(dir, h.BrewEpoch)
+	q, stop, err := h.firstFiles.openDeliveryQueue(dir, h.BrewEpoch, present)
 	if err != nil {
 		return nil, err
+	}
+	if q.standalone != nil {
+		a = q.standalone.config.adapter()
 	}
 	restricted, err := q.restricted()
 	if err == nil && startup != nil {
