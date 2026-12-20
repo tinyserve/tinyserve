@@ -126,7 +126,7 @@ func (j firstJob) checkEnvironment(offline bool) error {
 	}
 	for key, v := range env {
 		switch key {
-		case "HOME", "PATH", "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_CONFIG", "TINYSERVE_API", "TINYSERVE_UI_ADDR", "TINYSERVE_WEBHOOK_ADDR", "TINYSERVE_FIRST_IDENTITY", "TINYSERVE_KM_FIRST_AUTHORITY", "TINYSERVE_KM_ADAPTER", "TINYSERVE_KM_ADAPTER_SHA256", "TINYSERVE_KM_TOKEN_SHA256", "TINYSERVE_KM_MAINTENANCE_SHA256":
+		case "HOME", "PATH", "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_CONFIG", "TINYSERVE_API", "TINYSERVE_UI_ADDR", "TINYSERVE_WEBHOOK_ADDR", "TINYSERVE_FIRST_IDENTITY", "TINYSERVE_FIRST_BREW_SHA256", "TINYSERVE_KM_FIRST_AUTHORITY", "TINYSERVE_KM_ADAPTER", "TINYSERVE_KM_ADAPTER_SHA256", "TINYSERVE_KM_TOKEN_SHA256", "TINYSERVE_KM_MAINTENANCE_SHA256":
 		default:
 			return fmt.Errorf("unreviewed environment key: %s", key)
 		}
@@ -136,6 +136,34 @@ func (j firstJob) checkEnvironment(offline bool) error {
 	}
 	if env["PATH"] != firstRoot+"/bin:/usr/bin:/bin:/usr/sbin:/sbin" || (env["DOCKER_CONTEXT"] == "" && env["DOCKER_HOST"] == "") {
 		return fmt.Errorf("protected PATH and explicit Docker target required")
+	}
+	return nil
+}
+
+func (j firstJob) checkBrewBytes(enrolled bool, source, installed string) error {
+	env := j.EnvironmentVariables
+	pin, present := env["TINYSERVE_FIRST_BREW_SHA256"]
+	if !enrolled && !present {
+		return nil // independently commissioned legacy ledger
+	}
+	if !enrolled || !hexPin.MatchString(pin) {
+		return fmt.Errorf("first job and Homebrew enrollment disagree")
+	}
+	for key := range env {
+		if strings.HasPrefix(key, "TINYSERVE_KM_") && key != "TINYSERVE_KM_FIRST_AUTHORITY" {
+			return fmt.Errorf("enrolled job cannot override sealed credentials")
+		}
+	}
+	// Never execute the writable opt path. Both files must match the independent plist pin.
+	for _, path := range []string{source, installed} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Mode().Perm()&0111 == 0 {
+			return fmt.Errorf("invalid Homebrew executable: %s", path)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != pin {
+			return fmt.Errorf("Homebrew executable drift: %s", path)
+		}
 	}
 	return nil
 }
@@ -212,6 +240,18 @@ func checkFirstInstall(offline bool) error {
 	}
 	if id != env["TINYSERVE_FIRST_IDENTITY"] {
 		return fmt.Errorf("state or protected ledger identity mismatch")
+	}
+	epoch, err := brewStartup(data)
+	if err != nil {
+		return err
+	}
+	if err := j.checkBrewBytes(epoch != nil, "/opt/homebrew/opt/tinyserve/bin/tinyserved", firstProgram); err != nil {
+		return err
+	}
+	if epoch != nil {
+		if err := api.CheckFirstEpoch(data, epoch); err != nil {
+			return err
+		}
 	}
 	if offline {
 		if _, err := os.Lstat(firstRoot + "/first-authority.sock"); !os.IsNotExist(err) {

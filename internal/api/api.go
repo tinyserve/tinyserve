@@ -36,6 +36,7 @@ import (
 
 type Handler struct {
 	firstFiles     firstFiles
+	BrewEpoch      *BrewEpoch
 	lifecycleMu    sync.Mutex
 	queue          *protectedQueue
 	adminHash      string

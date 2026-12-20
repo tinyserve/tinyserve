@@ -21,8 +21,18 @@ import (
 	"tinyserve/webui"
 )
 
+// Outside the writable brew prefix, HOME and daemon backups. No path override.
+const brewRoot = "/private/etc/tinyserve-keinemagie"
+
+func brewStartup(data string) (*api.BrewEpoch, error) {
+	if _, err := os.Lstat(brewRoot); os.IsNotExist(err) {
+		return nil, nil
+	}
+	return installedEpoch(data)
+}
+
 func firstStartup(args []string) error {
-	if len(args) > 2 && (args[1] == "first-launchd" || args[1] == "check-first-install" || args[1] == "init-first-ledger") {
+	if len(args) > 2 && (args[1] == "first-launchd" || args[1] == "check-first-install" || args[1] == "init-first-ledger" || args[1] == "enroll-keinemagie") {
 		return fmt.Errorf("unexpected installation arguments")
 	}
 	launch := len(args) == 2 && args[1] == "first-launchd"
@@ -36,6 +46,13 @@ func firstStartup(args []string) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "enroll-keinemagie" {
+		if err := enrollHomebrew(); err != nil {
+			log.Fatal("offline KeineMagie enrollment refused; preserve evidence for independent review")
+		}
+		fmt.Println("new empty KeineMagie epoch; independent seal required before restart")
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "init-first-ledger" {
 		if initializeFirstLedger() != nil {
 			log.Fatal("offline ledger initialization refused; inspect commissioning history before proceeding")
@@ -87,6 +104,10 @@ func serve(apiAddr string) error {
 		return err
 	}
 
+	epoch, err := brewStartup(dataDir)
+	if err != nil {
+		return err
+	}
 	store, err := state.NewSQLiteStore(filepath.Join(dataDir, "state.db"))
 	if err != nil {
 		return fmt.Errorf("open state db: %w", err)
@@ -106,6 +127,7 @@ func serve(apiAddr string) error {
 
 	browserAuth := api.NewBrowserAuthMiddleware(store)
 	handler := api.NewHandler(store, generatedRoot, backupsDir, filepath.Join(dataDir, "state.db"), cloudflaredDir)
+	handler.BrewEpoch = epoch
 	handler.AccessLogs = api.NewAccessLogs(1000)
 	mux := http.NewServeMux()
 	handler.RegisterRoutes(mux, browserAuth)
@@ -156,7 +178,7 @@ func serve(apiAddr string) error {
 		return err
 	}
 	defer hookLn.Close()
-	stopProtected, err := handler.StartProtected(ctx, webhookMux, dataDir, func(held bool) error {
+	stopProtected, err := startDelivery(ctx, handler, webhookMux, dataDir, func(held bool) error {
 		if !held {
 			if err := store.Save(ctx, initialState); err != nil {
 				return fmt.Errorf("init state: %w", err)
@@ -169,13 +191,6 @@ func serve(apiAddr string) error {
 		return fmt.Errorf("protected webhook: %w", err)
 	}
 	defer stopProtected()
-	if os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "1" {
-		if stop, err := activateFirst(handler); err != nil {
-			log.Printf("first authority unavailable: %v", err)
-		} else {
-			defer stop()
-		}
-	}
 
 	// Start servers in goroutines
 	errChan := make(chan error, 3)
@@ -218,6 +233,23 @@ func serve(apiAddr string) error {
 	case err := <-errChan:
 		return err
 	}
+}
+
+func startDelivery(ctx context.Context, handler *api.Handler, mux *http.ServeMux, data string, startup func(bool) error) (func(), error) {
+	stop, err := handler.StartProtected(ctx, mux, data, startup)
+	if err != nil || os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") != "1" {
+		return stop, err
+	}
+	closeSocket, err := activateFirst(handler)
+	if err != nil {
+		if handler.BrewEpoch != nil {
+			stop()
+			return nil, fmt.Errorf("first authority unavailable: %w", err)
+		}
+		log.Printf("first authority unavailable: %v", err)
+		return stop, nil
+	}
+	return func() { closeSocket(); stop() }, nil
 }
 
 func autoRecoverServices(ctx context.Context, generatedRoot string) {

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +22,7 @@ import (
 // The lock covers startup recovery and the entire worker lifetime. Dispatch
 // intent is committed before exec; an orphaned child can never trigger replay.
 type protectedQueue struct {
+	epoch                *BrewEpoch
 	files                firstFiles
 	root                 string
 	rootInfo, ledgerInfo os.FileInfo
@@ -32,6 +35,36 @@ type protectedQueue struct {
 
 func openQueue(dir string) (*protectedQueue, func(), error) { return (firstFiles{}).openQueue(dir) }
 func (files firstFiles) openQueue(dir string) (*protectedQueue, func(), error) {
+	return files.openBoundQueue(dir, nil)
+}
+
+// BrewEpoch comes only from the platform administrator's sealed enrollment.
+type BrewEpoch struct {
+	Identity                                                   string
+	AdapterPath, AdapterSHA256, TokenSHA256, MaintenanceSHA256 string
+	Verify                                                     func() error
+}
+
+// CheckFirstEpoch checks the enrolled installation without starting recovery.
+// A non-nil epoch requires version 4 before initMaintenance can migrate anything.
+func CheckFirstEpoch(dir string, epoch *BrewEpoch) error {
+	if epoch == nil || epoch.Verify == nil || epoch.Verify() != nil || !(adapter{epoch.AdapterPath, epoch.AdapterSHA256, epoch.TokenSHA256}).pinned(io.Discard) {
+		return errors.New("invalid first enrollment or adapter")
+	}
+	root := filepath.Join(dir, "protected-keinemagie")
+	u := url.URL{Scheme: "file", Path: filepath.Join(root, "queue.db")}
+	db, err := sql.Open("sqlite", u.String()+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return (firstFiles{}).initMaintenance(db, root+".identity", epoch)
+}
+
+func (files firstFiles) openBoundQueue(dir string, epoch *BrewEpoch) (*protectedQueue, func(), error) {
+	if epoch != nil && (epoch.Verify == nil || epoch.Verify() != nil) {
+		return nil, nil, errors.New("invalid enrollment seal")
+	}
 	root := filepath.Join(dir, "protected-keinemagie")
 	anchor := root + ".identity"
 	f, err := os.Lstat(anchor)
@@ -63,9 +96,22 @@ func (files firstFiles) openQueue(dir string) (*protectedQueue, func(), error) {
 	}
 	db.SetMaxOpenConns(1)
 	cleanup := func() { db.Close(); lock.Close() }
-	if err = files.initMaintenance(db, anchor); err != nil {
+	if err = files.initMaintenance(db, anchor, epoch); err != nil {
 		cleanup()
 		return nil, nil, err
+	}
+	if epoch != nil {
+		if os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") != "1" {
+			if err := files.checkBrewReturn(db); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+		}
+		var foreign bool
+		if err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM jobs WHERE substr(payload,1,65) IS NOT ?)`, epoch.Identity+":").Scan(&foreign); err != nil || foreign {
+			cleanup()
+			return nil, nil, errors.New("foreign task in enrolled ledger")
+		}
 	}
 	_, err = db.Exec(`UPDATE jobs SET state='uncertain' WHERE state='running';
  UPDATE jobs SET due=0 WHERE state='busy'`)
@@ -95,7 +141,7 @@ func (files firstFiles) openQueue(dir string) (*protectedQueue, func(), error) {
 		cleanup()
 		return nil, nil, err
 	}
-	q := &protectedQueue{files: files, root: root, rootInfo: info, ledgerInfo: ledger, db: db, wake: make(chan struct{}, 1), changed: make(chan struct{})}
+	q := &protectedQueue{epoch: epoch, files: files, root: root, rootInfo: info, ledgerInfo: ledger, db: db, wake: make(chan struct{}, 1), changed: make(chan struct{})}
 	return q, sync.OnceFunc(cleanup), nil
 }
 func (q *protectedQueue) start(ctx context.Context, h *Handler, a adapter, cleanup func()) func() {
@@ -139,6 +185,13 @@ func (q *protectedQueue) step(ctx context.Context, h *Handler, a adapter) (bool,
 	if err != nil {
 		return false, err
 	}
+	if q.epoch != nil {
+		var ok bool
+		raw, ok = strings.CutPrefix(raw, q.epoch.Identity+":")
+		if !ok {
+			return false, errors.New("foreign task")
+		}
+	}
 	var p publicationRequest
 	if !exactObject([]byte(raw), &p) || !p.valid() || p.Run != run || p.Attempt != attempt {
 		return false, errors.New("invalid queued publication")
@@ -153,7 +206,7 @@ func (q *protectedQueue) step(ctx context.Context, h *Handler, a adapter) (bool,
 	if err != nil || active != "" {
 		return false, err
 	}
-	denied, err := q.floorBlocks(p)
+	denied, first, err := q.admitPublication(p)
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +217,7 @@ func (q *protectedQueue) step(ctx context.Context, h *Handler, a adapter) (bool,
 	if _, err = q.db.Exec(`UPDATE jobs SET state='running' WHERE id=?`, id); err != nil {
 		return false, err
 	}
-	res := a.invoke(p, q.root)
+	res := a.invoke(p, q.root, first)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	tx, err := q.db.Begin()
@@ -197,7 +250,7 @@ func (q *protectedQueue) lookup(p publicationRequest, submit bool) (deliveryResu
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var res deliveryResult
-	if q.failed {
+	if q.failed || (!submit && q.epoch != nil && q.epoch.Verify() != nil) {
 		return deliveryResult{}, 503, nil
 	}
 	if submit {
@@ -217,6 +270,9 @@ func (q *protectedQueue) lookup(p publicationRequest, submit bool) (deliveryResu
 		}
 	}
 	raw, _ := json.Marshal(p)
+	if q.epoch != nil {
+		raw = append([]byte(q.epoch.Identity+":"), raw...)
+	}
 	res.publicationRequest = p
 	var stored string
 	err := q.db.QueryRow(`SELECT payload,state,generation FROM jobs WHERE run=? AND attempt=? AND (payload=? OR state NOT IN ('rejected','stale')) ORDER BY payload=? DESC LIMIT 1`, p.Run, p.Attempt, string(raw), string(raw)).Scan(&stored, &res.State, &res.Generation)

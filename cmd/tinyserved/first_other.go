@@ -12,4 +12,8 @@ func checkFirstInstall(bool) error { return errors.New("first installation requi
 func activateFirst(*api.Handler) (func(), error) {
 	return nil, errors.New("launchd socket activation requires macOS and cgo")
 }
+func installedEpoch(string) (*api.BrewEpoch, error) {
+	return nil, errors.New("brew enrollment requires macOS and cgo")
+}
+func enrollHomebrew() error        { return errors.New("requires macOS and cgo") }
 func initializeFirstLedger() error { return errors.New("requires macOS and cgo") }

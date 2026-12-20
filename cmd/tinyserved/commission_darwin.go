@@ -24,6 +24,10 @@ import (
 var errCommission = errors.New("offline pre-queue commissioning refused")
 
 func commission(data, root string, owner uint32) error {
+	return initializeOffline(data, root, owner, false)
+}
+func enroll(data, root string, owner uint32) error { return initializeOffline(data, root, owner, true) }
+func initializeOffline(data, root string, owner uint32, brew bool) error {
 	uid := uint32(os.Geteuid())
 	for _, dir := range []string{data, data + "/generated"} {
 		if protectedNode(dir, uid, os.ModeDir) != nil {
@@ -38,12 +42,22 @@ func commission(data, root string, owner uint32) error {
 			return errCommission
 		}
 	}
-	return api.InitializeProtectedLedger(data, func() error { return spendCommission(data, root, owner) })
+	init := api.InitializeProtectedLedger
+	if brew {
+		if _, err := os.Lstat(root + "/anchor"); !os.IsNotExist(err) {
+			return errCommission
+		}
+		init = api.InitializeBrewEpoch
+	}
+	return init(data, func() error { return spend(data, root, owner, brew) })
 }
 
 // The reviewed record binds BOTH the quiesced original state and an
 // independently provisioned append-only inode outside daemon backups.
 func spendCommission(data, root string, owner uint32) error {
+	return spend(data, root, owner, false)
+}
+func spend(data, root string, owner uint32, brew bool) error {
 	path := data + "/state.db"
 	if protectedNode(path, uint32(os.Geteuid()), 0) != nil {
 		return errCommission
@@ -91,10 +105,18 @@ func spendCommission(data, root string, owner uint32) error {
 		return errCommission
 	}
 	b := meta.Sys().(*syscall.Stat_t)
-	if b.Uid != owner || b.Nlink != 1 || b.Flags&C.UF_APPEND == 0 {
+	if !appendWitness(b, owner) {
 		return errCommission
 	}
 	want := fmt.Sprintf("pre-queue-v1:gui/%d/homebrew.mxcl.tinyserve:%d:%d:%x:%d:%d\n", os.Geteuid(), s.Dev, s.Ino, h.Sum(nil), b.Dev, b.Ino)
+	if brew {
+		prefix := fmt.Sprintf("unknown-attempts-reviewed:keinemagie:gui/%d/homebrew.mxcl.tinyserve:%d:%d:%x:%d:%d:", os.Geteuid(), s.Dev, s.Ino, h.Sum(nil), b.Dev, b.Ino)
+		review := epochRecord(root+"/attempts.review", owner)
+		if !validReview(review, prefix) {
+			return errCommission
+		}
+		want = approvalFor(review)
+	}
 	if string(ticket) != want {
 		return errCommission
 	}
@@ -117,6 +139,9 @@ func spendCommission(data, root string, owner uint32) error {
 }
 
 func initializeFirstLedger() error {
+	if _, err := os.Lstat(brewRoot); !os.IsNotExist(err) {
+		return errCommission
+	}
 	u, err := user.Current()
 	if err != nil || os.Geteuid() != 501 || os.Getuid() != os.Geteuid() || os.Getenv("HOME") != u.HomeDir || os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") != "" {
 		return errCommission
@@ -149,4 +174,7 @@ func initializeFirstLedger() error {
 	return commission(data, firstRoot, 0)
 }
 
+func appendWitness(b *syscall.Stat_t, owner uint32) bool {
+	return b.Uid == owner && b.Nlink == 1 && b.Flags&C.UF_APPEND != 0
+}
 func onlyInitializer(pids string, pid int) bool { return pids == strconv.Itoa(pid)+"\n" }

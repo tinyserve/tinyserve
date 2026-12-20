@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -13,6 +14,14 @@ import (
 // predecessor and durably spend independent authorization in consume.
 // Never clean up interrupted attempts: even an empty directory fences retry.
 func InitializeProtectedLedger(dir string, consume func() error) error {
+	return initializeLedger(dir, consume, 3)
+}
+
+// InitializeBrewEpoch creates a non-downgradable ledger, never an import.
+func InitializeBrewEpoch(dir string, consume func() error) error {
+	return initializeLedger(dir, consume, 4)
+}
+func initializeLedger(dir string, consume func() error, version int) error {
 	parent, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -59,7 +68,7 @@ func InitializeProtectedLedger(dir string, consume func() error) error {
 		return err
 	}
 	defer db.Close()
-	_, err = db.Exec(`BEGIN IMMEDIATE;
+	_, err = db.Exec(fmt.Sprintf(`BEGIN IMMEDIATE;
  CREATE TABLE jobs (
  id INTEGER PRIMARY KEY, run INTEGER NOT NULL, attempt INTEGER NOT NULL,
  payload TEXT NOT NULL, state TEXT NOT NULL, generation TEXT NOT NULL DEFAULT '',
@@ -71,8 +80,8 @@ func InitializeProtectedLedger(dir string, consume func() error) error {
  CREATE TABLE used_windows(id TEXT PRIMARY KEY NOT NULL);
  CREATE TABLE first_incidents(id TEXT PRIMARY KEY NOT NULL);
  INSERT INTO maintenance(slot,active,identity) VALUES(1,'',lower(hex(randomblob(32))));
- PRAGMA user_version=3;
- COMMIT;`)
+ PRAGMA user_version=%d;
+ COMMIT;`, version))
 	if err != nil {
 		return err
 	}

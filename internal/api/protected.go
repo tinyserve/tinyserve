@@ -107,7 +107,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return b.buf.Write(p)
 }
-func (a adapter) invoke(p publicationRequest, root string) deliveryResult {
+func (a adapter) invoke(p publicationRequest, root string, first *firstInstallation) deliveryResult {
 	unknown := deliveryResult{publicationRequest: p, State: "uncertain"}
 	// Never re-open the configured pathname for execution after hashing it.
 	// Stage only the exact verified bytes in the private queue directory.
@@ -121,6 +121,10 @@ func (a adapter) invoke(p publicationRequest, root string) deliveryResult {
 		return unknown
 	}
 	raw, _ := json.Marshal(p)
+	if first != nil {
+		// Old adapters reject this envelope rather than treating it as ordinary work.
+		raw, _ = json.Marshal(map[string]any{"protocol": "km-descendant-v1", "first": first.target, "validator": first.validator, "candidate": p})
+	}
 	cmd := exec.Command(file.Name())
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
@@ -163,6 +167,13 @@ func (h *Handler) RegisterProtected(ctx context.Context, m *http.ServeMux, dir s
 func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir string, startup func(held bool) error) (func(), error) {
 	a := adapter{os.Getenv("TINYSERVE_KM_ADAPTER"), os.Getenv("TINYSERVE_KM_ADAPTER_SHA256"), os.Getenv("TINYSERVE_KM_TOKEN_SHA256")}
 	admin := os.Getenv("TINYSERVE_KM_MAINTENANCE_SHA256")
+	if e := h.BrewEpoch; e != nil {
+		if admin != "" || a != (adapter{}) {
+			return nil, fmt.Errorf("conflicting brew credentials")
+		}
+		a = adapter{e.AdapterPath, e.AdapterSHA256, e.TokenSHA256}
+		admin = e.MaintenanceSHA256
+	}
 	if admin != "" && (!digestRE.MatchString(admin) || admin == a.tokenHash) {
 		return nil, fmt.Errorf("invalid maintenance credential configuration")
 	}
@@ -171,7 +182,7 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 	}
 	// Plain Homebrew installations have no protected delivery ledger. Never
 	// initialize one implicitly or ignore an incomplete protected install.
-	if a == (adapter{}) && admin == "" && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "" {
+	if h.BrewEpoch == nil && a == (adapter{}) && admin == "" && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "" {
 		install := h.firstFiles.dir
 		if install == "" {
 			install = firstDir
@@ -187,7 +198,10 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 			return func() {}, nil
 		}
 	}
-	q, stop, err := h.firstFiles.openQueue(dir)
+	// The system job owns the same queue, but only the ordinary Brew job
+	// runs recurring deliveries. Keep status and maintenance available.
+	firstOnly := h.BrewEpoch != nil && os.Getenv("TINYSERVE_KM_FIRST_AUTHORITY") == "1"
+	q, stop, err := h.firstFiles.openBoundQueue(dir, h.BrewEpoch)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +219,7 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 	}
 	handle := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !bearerOK(r, a.tokenHash) {
+		if !h.bearerOK(r, a.tokenHash) {
 			w.WriteHeader(403)
 			return
 		}
@@ -219,9 +233,16 @@ func (h *Handler) StartProtected(ctx context.Context, m *http.ServeMux, dir stri
 			w.WriteHeader(400)
 			return
 		}
+		if firstOnly && r.URL.Path == protectedPath {
+			w.WriteHeader(http.StatusLocked)
+			return
+		}
 		q.serve(w, r, p, r.URL.Path == protectedPath)
 	}
 	m.HandleFunc(protectedPath, handle)
 	m.HandleFunc(protectedPath+"/status", handle)
+	if firstOnly {
+		return stop, nil
+	}
 	return q.start(ctx, h, a, stop), nil
 }

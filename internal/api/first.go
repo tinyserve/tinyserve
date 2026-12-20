@@ -132,6 +132,17 @@ func (req firstRequest) advance(tx *sql.Tx, id string) bool {
 			floor = req.pins.validator
 			// Reject old work atomically without consuming the pinned run's key.
 			target, _ := json.Marshal(req.pins.target)
+			var version int
+			if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil {
+				return false
+			}
+			if version == 4 {
+				var epoch string
+				if tx.QueryRow("SELECT identity FROM maintenance WHERE slot=1").Scan(&epoch) != nil {
+					return false
+				}
+				target = append([]byte(epoch+":"), target...)
+			}
 			if _, err := tx.Exec(`UPDATE jobs SET state='rejected' WHERE state IN ('busy','queued') AND payload<>?`, string(target)); err != nil {
 				return false
 			}
@@ -161,15 +172,31 @@ func (q *protectedQueue) restricted() (bool, error) {
 
 // Caller has validated the current window and holds lifecycleMu or q.mu.
 func (q *protectedQueue) floorBlocks(p publicationRequest) (bool, error) {
-	var floor, id, publication string
-	if err := q.db.QueryRow(`SELECT floor,first_id,publication FROM maintenance WHERE slot=1`).Scan(&floor, &id, &publication); err != nil {
-		return true, err
+	blocked, _, err := q.admitPublication(p)
+	return blocked, err
+}
+
+// A fresh epoch never installs the first writer. Once confirmed and reconciled,
+// only the sealed recurring adapter may evaluate descendants of that writer.
+func (q *protectedQueue) admitPublication(p publicationRequest) (bool, *firstInstallation, error) {
+	var floor, id, publication, phase string
+	if err := q.db.QueryRow(`SELECT floor,first_id,publication,phase FROM maintenance WHERE slot=1`).Scan(&floor, &id, &publication, &phase); err != nil {
+		return true, nil, err
 	}
 	if floor == "" {
-		return false, nil
+		return q.epoch != nil, nil, nil
 	}
 	pins, err := q.files.verify(id, publication, floor)
-	return err != nil || p != pins.target, err
+	if err != nil {
+		return true, nil, err
+	}
+	if q.epoch == nil {
+		return p != pins.target, nil, nil
+	}
+	if phase != "confirmed" || !p.valid() || p.Source == pins.target.Source || p.Image == pins.target.Image || p.Run == pins.target.Run {
+		return true, nil, nil
+	}
+	return false, &pins, nil
 }
 
 const firstDir = "/Library/Keinemagie"

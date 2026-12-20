@@ -1,5 +1,8 @@
 # KeineMagie protected delivery — adapter v2 (disabled by default)
 
+For unconfigured Homebrew 0.1.24, see [new epoch enrollment](brew-epoch.md).
+This is not pre-queue commissioning or authorization for the first writer.
+
 Fixed operator-installed executable, **no arguments**, cwd `/`, environment only
 `PATH=/usr/bin:/bin`. Stdin is one compact UTF-8 JSON object followed by LF and
 EOF: exactly the eight fields in the 70c5d256 Tinyserve POST (no envelope,

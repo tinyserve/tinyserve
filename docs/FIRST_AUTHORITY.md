@@ -13,8 +13,11 @@ Nothing here provisions a machine or authorizes a transition.
   same HOME, protected ledger and Docker context. Do not run two instances or
   replace a ledger. The offline exception below is for a proven pre-queue installation only. `first-launchd` and `TINYSERVE_KM_FIRST_AUTHORITY=1` must both be present.
   Invalid installation inputs refuse startup before opening state.
-  Activation failure logs an error and leaves this endpoint unavailable; the
-  existing ledger and other services continue. No alternate socket or TCP fallback.
+  For a legacy ledger, activation failure logs an error and leaves this endpoint
+  unavailable; the existing ledger and other services continue. For an
+  [enrolled Brew epoch](brew-epoch.md#first-authority-on-the-enrolled-ledger-apple-silicon-macos-cgo)
+  use the verified package copy, sealed credentials and handback procedure
+  there instead of building another executable; activation failure stops startup. No alternate socket or TCP fallback.
 * The socket must be root-owned and connectable by the administrator. Every
   ancestor, **including `/Library`**, must be a real root-owned directory without
   group/other write bits, as required by the client. A group-writable `/Library`
@@ -198,6 +201,9 @@ imports Python `policy2_first.installed()` and the original `_exchange` and uses
 only the fixture path and root ownership metadata on the client. Go provisions
 synthetic trusted tuples independently. Tests reopen the ledger, exercise held
 recovery and reconciliation, check stale retries and rollback, and deploy a sibling
-with fake Docker. `TestFirstDurability` also runs without the Python checkout.
+with fake Docker. `TestBrewFirstClient` repeats the Python exchange on schema 4,
+rejects premature GUI reopen, then checks authenticated pinned submission and
+status via a fixture adapter after explicit reconciliation and Brew reopen.
+`TestFirstDurability` also runs without the Python checkout.
 These are ledger reopens and fresh test processes, not a physical reboot, production launchd activation,
 or a migration of real stores.

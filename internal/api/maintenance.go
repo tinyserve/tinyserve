@@ -26,9 +26,15 @@ type maintenanceRequest struct {
 	Challenge string `json:"challenge"`
 }
 
-func bearerOK(r *http.Request, want string) bool {
+func (h *Handler) bearerOK(r *http.Request, want string) bool {
 	auth := r.Header.Get("Authorization")
 	key := strings.TrimPrefix(auth, "Bearer ")
+	if e := h.BrewEpoch; e != nil {
+		secret, ok := strings.CutPrefix(key, e.Identity+".")
+		if !ok || len(secret) < 32 {
+			return false
+		}
+	}
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 	if len(r.Header.Values("Authorization")) != 1 || key == auth || len(key) < 32 || strings.ContainsAny(key, " \t\n\r") || subtle.ConstantTimeCompare([]byte(hash), []byte(want)) != 1 {
 		return false
@@ -37,20 +43,23 @@ func bearerOK(r *http.Request, want string) bool {
 }
 
 // A jobs-only database cannot prove that maintenance history never existed.
-func (files firstFiles) initMaintenance(db *sql.DB, anchor string) error {
+func (files firstFiles) initMaintenance(db *sql.DB, anchor string, epoch *BrewEpoch) error {
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
+	if (version == 4) != (epoch != nil) {
+		return errors.New("ledger enrollment mismatch")
+	}
 	switch version {
-	case 1, 2, 3:
+	case 1, 2, 3, 4:
 	default:
 		return errors.New("unsupported maintenance ledger")
 	}
 	// A separate data-dir anchor distinguishes lost/replaced ledgers from
 	// first enable. Incomplete provisioning also fails closed.
 	var identity string
-	if err := db.QueryRow(`SELECT identity FROM maintenance WHERE slot=1`).Scan(&identity); err != nil || !digestRE.MatchString(identity) {
+	if err := db.QueryRow(`SELECT identity FROM maintenance WHERE slot=1`).Scan(&identity); err != nil || !digestRE.MatchString(identity) || (epoch != nil && identity != epoch.Identity) {
 		return errors.New("invalid ledger identity")
 	}
 	if b, err := os.ReadFile(anchor); err != nil || string(b) != identity {
@@ -86,9 +95,37 @@ func (files firstFiles) initMaintenance(db *sql.DB, anchor string) error {
 	return err
 }
 
+func (files firstFiles) checkBrewReturn(db *sql.DB) error {
+	var first, phase, active string
+	if err := db.QueryRow(`SELECT first_id,phase,active FROM maintenance WHERE slot=1`).Scan(&first, &phase, &active); err != nil {
+		return err
+	}
+	// Do not recover or dispatch as the GUI job during a system handover.
+	// A later unrelated maintenance hold still reopens normally.
+	if first == "" {
+		dir := files.dir
+		if dir == "" {
+			dir = firstDir
+		}
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			return errors.New("pending first installation")
+		}
+		return nil
+	}
+	if active == first || phase != "confirmed" {
+		return errors.New("first authority reconciliation required")
+	}
+	return nil
+}
+
 type windowReader interface{ QueryRow(string, ...any) *sql.Row }
 
 func (q *protectedQueue) currentWindow(db windowReader) (string, error) {
+	if q.epoch != nil {
+		if err := q.epoch.Verify(); err != nil {
+			return "", err
+		}
+	}
 	root, err := os.Lstat(q.root)
 	if err != nil || !os.SameFile(root, q.rootInfo) || root.Mode().Perm()&0077 != 0 {
 		return "", errors.New("protected directory changed")
@@ -139,7 +176,7 @@ func (h *Handler) maintenance(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
-	if !bearerOK(r, h.adminHash) {
+	if !h.bearerOK(r, h.adminHash) {
 		w.WriteHeader(403)
 		return
 	}
@@ -219,6 +256,16 @@ func (q *protectedQueue) maintenanceTransition(req maintenanceRequest, first *fi
 				return 200
 			}
 		} else {
+			// Reconciliation cannot stand in for first-authority readback.
+			if q.epoch != nil {
+				var incomplete bool
+				if err := tx.QueryRow(`SELECT first_id<>'' AND phase<>'confirmed' FROM maintenance WHERE slot=1`).Scan(&incomplete); err != nil {
+					return 503
+				}
+				if incomplete {
+					return 409
+				}
+			}
 			next = ""
 		}
 	default:
