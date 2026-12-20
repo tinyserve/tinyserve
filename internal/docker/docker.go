@@ -18,6 +18,7 @@ import (
 )
 
 type Runner struct {
+	protectedMounts  []string
 	exclusionMu      sync.RWMutex
 	excluded         map[string]bool
 	Workdir          string
@@ -37,7 +38,7 @@ func detectLegacyCompose() bool {
 	return false
 }
 
-// No external commands during package init: verify launch custody first.
+// No external commands during package init: defer discovery until a runner needs it.
 var useLegacyCompose = sync.OnceValue(detectLegacyCompose)
 
 // ComposeCommand returns the compose command being used (for diagnostics)
@@ -146,17 +147,18 @@ func (r *Runner) InspectStartedAt(ctx context.Context, names []string) (map[stri
 // WaitHealthy polls container status until all target services are running and healthy.
 // If services is empty, it checks all services. Returns error on timeout or context cancellation.
 func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout time.Duration) error {
-	r.exclusionMu.RLock()
-	allExcluded := len(r.excluded) > 0
-	for _, excluded := range r.excluded {
-		if !excluded {
-			allExcluded = false
-			break
+	if len(services) == 0 {
+		r.exclusionMu.RLock()
+		for name, excluded := range r.excluded {
+			if !excluded {
+				services = append(services, name)
+			}
 		}
-	}
-	r.exclusionMu.RUnlock()
-	if len(services) == 0 && allExcluded {
-		return nil
+		empty := len(r.excluded) > 0 && len(services) == 0
+		r.exclusionMu.RUnlock()
+		if empty {
+			return nil
+		}
 	}
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(2 * time.Second)
@@ -177,6 +179,7 @@ func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout tim
 		containers, _, err := r.PSStatus(ctx)
 		if err == nil && len(containers) > 0 {
 			allHealthy := true
+			seen := make(map[string]bool)
 			for _, c := range containers {
 				svcName := strings.ToLower(c.Service)
 				r.exclusionMu.RLock()
@@ -186,6 +189,7 @@ func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout tim
 					continue
 				}
 
+				seen[svcName] = true
 				// Check state is running (compose may append extra info)
 				state := strings.ToLower(c.State)
 				if !strings.HasPrefix(state, "running") {
@@ -202,7 +206,7 @@ func (r *Runner) WaitHealthy(ctx context.Context, services []string, timeout tim
 				}
 			}
 
-			if allHealthy {
+			if allHealthy && len(seen) > 0 && (checkAll || len(seen) == len(targets)) {
 				return nil
 			}
 		}

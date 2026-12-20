@@ -54,3 +54,33 @@ Generated and runtime files live at `~/Library/Application Support/tinyserve/` (
 - Enhance Web UI with forms for service management and live logs view.
 - Add documentation for non-Cloudflare Tunnel setups (reverse proxy + firewall).
 - Add deployment workflow documentation (GitHub Actions → registry → pull).
+
+## Externally managed services
+
+The legacy `keinemagie` registry entry reserves its data mounts and, when
+enabled, keeps its Cloudflare ingress. TinyServe omits the backend from new
+Compose files. The external owner supplies the Traefik labels and joins the
+edge network. Startup, deploy and rollback filter old Compose bundles using
+the current registry, protected names and Docker mount information. Keep the
+registry entry and record stable, absolute data paths there. TinyServe cannot
+identify an unregistered, unrelated-looking mount while its container is absent.
+
+The old publication webhook is closed, including for unrestricted tokens.
+Other services keep their bearer-authenticated deploy webhook. New token
+scopes survive restarts. Earlier databases did not store restrictions, so
+review and replace any older tokens that were meant to be scoped.
+
+A normal Homebrew installation needs no enrollment. Evidence of a previous
+delivery installation (including a lone identity, acknowledgment, system job
+or legacy environment setting) stops startup before registry creation and
+autorecovery. Preserve the registry, queues, anchors, handover files and
+application history. Disable old dispatch, identify the active writer and
+reconcile queued, busy, running and uncertain work offline before retiring
+the old installation. Never reset a queue or retry an unknown result.
+The ordinary install marker remains until explicit `ack-install-handover`.
+
+Rollback restores Compose configuration only. Keep persistent data outside
+generated and backup directories. Inspect failed staging directories before
+cleanup because a partial start may have written to a relative bind mount.
+External delivery requires a separate authenticated trigger to the application's
+standalone adapter and verification of its final result.

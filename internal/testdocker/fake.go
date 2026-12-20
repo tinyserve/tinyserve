@@ -24,6 +24,7 @@ case "$*" in
   cat "$FAKE_DOCKER_ROOT/mounts" ;;
  *"ps --format json"*) if [ -f "$FAKE_DOCKER_ROOT/ps" ]; then cat "$FAKE_DOCKER_ROOT/ps"; exit; fi; printf '%s\n' '[{"Service":"keinemagie","State":"exited","Health":"unhealthy"},{"Service":"other","State":"running"},{"Service":"traefik","State":"running"}]' ;;
  *" up "*|*" pull "*)
+  case " $* " in *" up "*) if [ "$FAKE_PARTIAL_UP" = 1 ]; then touch written; exit 1; fi;; esac
   case " $* " in *" --env-file /dev/null "*) ;; *) exit 93;; esac
   if [ -n "$FAKE_RETARGET_LINK" ]; then rm "$FAKE_RETARGET_LINK"; ln -s "$FAKE_RETARGET_DEST" "$FAKE_RETARGET_LINK"; fi
   prev=''

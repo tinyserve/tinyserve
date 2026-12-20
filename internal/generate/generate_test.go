@@ -569,3 +569,17 @@ func TestStagingDirUniqueness(t *testing.T) {
 		t.Error("traefik config should exist")
 	}
 }
+
+func TestExternalRouteWithoutWriter(t *testing.T) {
+	s := state.NewState()
+	s.Services = []state.Service{{Name: "KeineMagie", Image: "old-writer", Enabled: true, Hostnames: []string{"external.example.org"}}, {Name: "other", Image: "safe", Enabled: true}}
+	out, err := GenerateBaseFiles(t.Context(), s, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose, _ := os.ReadFile(out.ComposePath)
+	ingress, _ := os.ReadFile(out.Cloudflared)
+	if strings.Contains(string(compose), "old-writer") || !strings.Contains(string(compose), "image: safe") || !strings.Contains(string(ingress), "external.example.org") {
+		t.Fatal("external backend must remain ingress-only")
+	}
+}

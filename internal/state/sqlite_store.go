@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 const schema = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -105,7 +105,7 @@ func (s *SQLiteStore) migrate() error {
 	defer s.mu.Unlock()
 
 	var version int
-	err := s.db.QueryRow("SELECT version FROM schema_version LIMIT 1").Scan(&version)
+	err := s.db.QueryRow("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1").Scan(&version)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		if !isTableNotFoundError(err) {
 			return fmt.Errorf("check version: %w", err)
@@ -155,11 +155,21 @@ func (s *SQLiteStore) migrate() error {
 		_, _ = s.db.Exec(`ALTER TABLE services ADD COLUMN entrypoint TEXT`)
 	}
 
-	if _, err := s.db.Exec(`INSERT OR REPLACE INTO schema_version (version) VALUES (?)`, schemaVersion); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if version < 6 {
+		if _, err := tx.Exec(`ALTER TABLE tokens ADD COLUMN services TEXT NOT NULL DEFAULT '[]'`); err != nil {
+			return fmt.Errorf("add token scopes: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO schema_version (version) VALUES (?)`, schemaVersion); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) Close() error {
@@ -274,7 +284,9 @@ func (s *SQLiteStore) Load(ctx context.Context) (State, error) {
 			_ = json.Unmarshal([]byte(env.String), &svc.Env)
 		}
 		if volumes.Valid && volumes.String != "" {
-			_ = json.Unmarshal([]byte(volumes.String), &svc.Volumes)
+			if err := json.Unmarshal([]byte(volumes.String), &svc.Volumes); err != nil {
+				return State{}, fmt.Errorf("read service volumes: %w", err)
+			}
 		}
 		if command.Valid && command.String != "" {
 			_ = json.Unmarshal([]byte(command.String), &svc.Command)
@@ -303,7 +315,7 @@ func (s *SQLiteStore) Load(ctx context.Context) (State, error) {
 
 	// Load tokens
 	tokenRows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, hash, created_at, last_used FROM tokens
+		SELECT id, name, hash, created_at, last_used, services FROM tokens
 	`)
 	if err != nil {
 		return State{}, fmt.Errorf("load tokens: %w", err)
@@ -312,13 +324,16 @@ func (s *SQLiteStore) Load(ctx context.Context) (State, error) {
 
 	for tokenRows.Next() {
 		var tok APIToken
-		var createdAtStr string
+		var createdAtStr, services string
 		var lastUsed sql.NullString
 
-		if err := tokenRows.Scan(&tok.ID, &tok.Name, &tok.Hash, &createdAtStr, &lastUsed); err != nil {
+		if err := tokenRows.Scan(&tok.ID, &tok.Name, &tok.Hash, &createdAtStr, &lastUsed, &services); err != nil {
 			return State{}, fmt.Errorf("scan token: %w", err)
 		}
 
+		if err := json.Unmarshal([]byte(services), &tok.Services); err != nil {
+			return State{}, fmt.Errorf("read token scope: %w", err)
+		}
 		if t, err := time.Parse(time.RFC3339Nano, createdAtStr); err == nil {
 			tok.CreatedAt = t
 		}
@@ -515,15 +530,17 @@ func (s *SQLiteStore) Save(ctx context.Context, st State) error {
 			lastUsed = sql.NullString{String: tok.LastUsed.Format(time.RFC3339Nano), Valid: true}
 		}
 
+		scope, _ := json.Marshal(tok.Services)
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO tokens (id, name, hash, created_at, last_used)
-			VALUES (?, ?, ?, ?, ?)
+			INSERT INTO tokens (id, name, hash, created_at, last_used, services)
+			VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				name = excluded.name,
 				hash = excluded.hash,
+				services = excluded.services,
 				last_used = excluded.last_used
 		`,
-			tok.ID, tok.Name, tok.Hash, tok.CreatedAt.Format(time.RFC3339Nano), lastUsed,
+			tok.ID, tok.Name, tok.Hash, tok.CreatedAt.Format(time.RFC3339Nano), lastUsed, string(scope),
 		)
 		if err != nil {
 			return fmt.Errorf("upsert token %s: %w", tok.ID, err)

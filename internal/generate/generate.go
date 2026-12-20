@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"tinyserve/internal/docker"
 	"tinyserve/internal/state"
 )
 
@@ -125,7 +126,7 @@ func writeCompose(path string, s state.State) error {
 `, whoamiHost))
 
 	for _, svc := range s.Services {
-		if !svc.Enabled {
+		if !svc.Enabled || docker.ProtectedService(sanitizeName(svc.Name)) {
 			continue
 		}
 		appendService(&sb, svc, domain)
@@ -389,4 +390,32 @@ func unique(in []string) []string {
 		out = append(out, h)
 	}
 	return out
+}
+
+// ManagedRunner also protects disabled registry entries, even while their
+// container is absent and the selected bundle predates the external service.
+func ManagedRunner(dir, dataRoot string, st state.State) *docker.Runner {
+	r := docker.NewRunner(dir)
+	r.ProtectMount("bind", filepath.Join(dataRoot, "services", docker.ManagedComposeService))
+	for _, svc := range st.Services {
+		if !docker.ProtectedService(sanitizeName(svc.Name)) {
+			continue
+		}
+		for _, mount := range svc.Volumes {
+			source, _, ok := strings.Cut(mount, ":")
+			switch {
+			case !ok || source == "" || strings.Contains(source, "$"):
+				r.ProtectMount("bind", "") // unresolved source
+			case filepath.IsAbs(source):
+				r.ProtectMount("bind", source)
+			case strings.HasPrefix(source, ".") || strings.Contains(source, "/"):
+				r.ProtectMount("bind", filepath.Join(dataRoot, "generated", "current", source))
+				r.ProtectMount("bind", filepath.Join(dir, source))
+			default:
+				r.ProtectMount("volume", source)
+				r.ProtectMount("volume", st.Settings.ComposeProjectName+"_"+source)
+			}
+		}
+	}
+	return r
 }

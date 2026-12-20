@@ -30,7 +30,7 @@ func ProtectedService(name string) bool {
 func CheckTargets(names []string) error {
 	for _, name := range names {
 		if ProtectedService(name) {
-			return fmt.Errorf("keinemagie is managedCompose: use its lifecycle runner; tinyserve mutation denied")
+			return ErrProtectedTarget
 		}
 		if name == "" || strings.TrimSpace(name) != name || strings.HasPrefix(name, "-") {
 			return fmt.Errorf("invalid service target")
@@ -105,8 +105,8 @@ func overlap(a, b string) bool {
 	if !strings.HasPrefix(a, "bind:") || !strings.HasPrefix(b, "bind:") {
 		return false
 	}
-	a = strings.TrimPrefix(a, "bind:")
-	b = strings.TrimPrefix(b, "bind:")
+	a = strings.ToLower(strings.TrimPrefix(a, "bind:"))
+	b = strings.ToLower(strings.TrimPrefix(b, "bind:"))
 	contains := func(parent, child string) bool {
 		rel, err := filepath.Rel(parent, child)
 		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
@@ -121,9 +121,11 @@ func composeIdentities(value any) any {
 	case string:
 		return strings.ReplaceAll(v, "$$", "$")
 	case []any:
+		decoded := make([]any, len(v))
 		for i := range v {
-			v[i] = composeIdentities(v[i])
+			decoded[i] = composeIdentities(v[i])
 		}
+		return decoded
 	case map[string]any:
 		decoded := make(map[string]any, len(v))
 		for k, item := range v {
@@ -216,10 +218,9 @@ func pinComposeMounts(raw string) (string, error) {
 	return string(encoded), err
 }
 
-// CheckService applies the dispatch policy without pulling or starting anything.
-func (r *Runner) CheckService(ctx context.Context, name string) error {
-	_, err := r.managedMutation(ctx, "check", []string{name})
-	return err
+// ProtectMount reserves an external resource before the runner is used.
+func (r *Runner) ProtectMount(kind, source string) {
+	r.protectedMounts = append(r.protectedMounts, mountIdentity(kind, source))
 }
 
 func (r *Runner) managedMutation(ctx context.Context, operation string, requested []string) (string, error) {
@@ -242,7 +243,7 @@ func (r *Runner) managedMutation(ctx context.Context, operation string, requeste
 	if err != nil {
 		return "", fmt.Errorf("managedCompose: invalid resolved config")
 	}
-	var document any
+	var document map[string]any
 	decoder := json.NewDecoder(bytes.NewBufferString(raw))
 	decoder.UseNumber()
 	if decoder.Decode(&document) != nil {
@@ -258,7 +259,7 @@ func (r *Runner) managedMutation(ctx context.Context, operation string, requeste
 		return "", ErrProtectedTarget
 	}
 	blocked := map[string]bool{}
-	mounts := []string{}
+	mounts := append([]string(nil), r.protectedMounts...)
 	containers := map[string]bool{}
 	volumeID := func(kind, source string) string {
 		if kind == "volume" {
@@ -581,17 +582,33 @@ func (r *Runner) managedMutation(ctx context.Context, operation string, requeste
 	if err := CheckTargets(targets); err != nil {
 		return "", err
 	}
-	if operation == "check" {
-		return "", nil
+	// Compose can reconcile top-level volumes independently of target
+	// selection. Never hand it a blocked service or an unused volume.
+	services, _ := document["services"].(map[string]any)
+	volumes, _ := document["volumes"].(map[string]any)
+	used := map[string]bool{}
+	for name, svc := range cfg.Services {
+		if blocked[name] {
+			delete(services, name)
+			continue
+		}
+		for _, mount := range svc.Volumes {
+			if mount.Type == "volume" {
+				used[mount.Source] = true
+			}
+		}
 	}
-	// Execute the canonical snapshot checked above. Compose consumes its preserved
-	// dollar escaping on this parse. No options are supplied by a caller.
+	for key := range volumes {
+		if !used[key] {
+			delete(volumes, key)
+		}
+	}
 	f, err := os.CreateTemp(filepath.Dir(source), ".managed-compose-*.json")
 	if err != nil {
 		return "", fmt.Errorf("managedCompose: create snapshot: %w", err)
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.WriteString(raw); err != nil {
+	if err = json.NewEncoder(f).Encode(document); err != nil {
 		f.Close()
 		return "", err
 	}

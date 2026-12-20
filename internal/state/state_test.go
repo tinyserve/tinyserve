@@ -616,3 +616,52 @@ func TestSQLiteStoreTokens(t *testing.T) {
 		t.Errorf("wrong token remaining: %s", reloaded3.Tokens[0].ID)
 	}
 }
+
+func TestWebhookScopeSurvivesRestart(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.db")
+	db, err := NewSQLiteStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewState()
+	st.Tokens = []APIToken{{ID: "one", Hash: "test", Services: []string{"other"}}}
+	if err := db.Save(t.Context(), st); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db, err = NewSQLiteStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := db.Load(t.Context())
+	if err != nil || len(got.Tokens) != 1 || len(got.Tokens[0].Services) != 1 || got.Tokens[0].Services[0] != "other" {
+		t.Fatal("lost service restriction", err)
+	}
+}
+
+func TestMigrateV5WebhookToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := NewState()
+	st.Tokens = []APIToken{{ID: "old", Hash: "retained"}}
+	if err := db.Save(t.Context(), st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`ALTER TABLE tokens DROP COLUMN services; DELETE FROM schema_version; INSERT INTO schema_version VALUES(4),(5)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := db.Load(t.Context())
+	if err != nil || len(got.Tokens) != 1 || got.Tokens[0].Hash != "retained" || len(got.Tokens[0].Services) != 0 {
+		t.Fatal("legacy token changed", err)
+	}
+}

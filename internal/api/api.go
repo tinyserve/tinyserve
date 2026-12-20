@@ -26,6 +26,7 @@ import (
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/mem"
 	"tinyserve/internal/auth"
+	"tinyserve/internal/backup"
 	"tinyserve/internal/cloudflare"
 	"tinyserve/internal/docker"
 	"tinyserve/internal/generate"
@@ -35,11 +36,7 @@ import (
 )
 
 type Handler struct {
-	firstFiles     firstFiles
-	BrewEpoch      *BrewEpoch
 	lifecycleMu    sync.Mutex
-	queue          *protectedQueue
-	adminHash      string
 	Store          state.Store
 	GeneratedRoot  string
 	BackupsDir     string
@@ -61,7 +58,6 @@ func NewHandler(store state.Store, generatedRoot, backupsDir, statePath, cloudfl
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, browserAuth *BrowserAuthMiddleware) {
-	mux.HandleFunc(maintenancePath, h.maintenance)
 	mux.HandleFunc("/status", h.handleStatus)
 	mux.HandleFunc("/version", h.handleVersion)
 	mux.HandleFunc("/services", h.handleServices)
@@ -266,10 +262,7 @@ func (h *Handler) HandleLogsReadOnly(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
 	if r.Method != http.MethodPost {
@@ -283,7 +276,7 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if denyManagedService(w, held, serviceName) {
+	if denyManagedService(w, serviceName) {
 		return
 	}
 	matchedToken, status, msg := h.requireWebhookToken(r)
@@ -331,9 +324,9 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := sanitizeName(st.Services[serviceIdx].Name)
-	if err := h.applyConfig(ctx, st, []string{target}, timeout); err != nil {
-		if held && errors.Is(err, docker.ErrProtectedTarget) {
-			w.WriteHeader(http.StatusLocked)
+	if _, _, err := h.applyConfig(ctx, st, []string{target}, timeout); err != nil {
+		if errors.Is(err, docker.ErrProtectedTarget) {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		http.Error(w, fmt.Sprintf("deploy failed: %v", err), http.StatusInternalServerError)
@@ -377,11 +370,31 @@ type purgeCacheRequest struct {
 	Files           []string `json:"files,omitempty"`
 }
 
-func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
+// A duplicate ID would silently replace the existing row on SQLite upsert.
+func serviceConflict(services []state.Service, index int, candidate state.Service) error {
+	for i, existing := range services {
+		if i == index {
+			continue
+		}
+		if candidate.ID != "" && existing.ID == candidate.ID {
+			return fmt.Errorf("service ID already exists")
+		}
+		if strings.EqualFold(existing.Name, candidate.Name) {
+			return fmt.Errorf("service name already exists")
+		}
+		for _, host := range existing.Hostnames {
+			for _, alias := range candidate.Hostnames {
+				if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(alias, ".")) {
+					return fmt.Errorf("hostname %q already used by service %q", alias, existing.Name)
+				}
+			}
+		}
 	}
+	return nil
+}
+
+func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
 	var payload addServiceRequest
@@ -420,7 +433,7 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 		svc.Name = nameFromImage(svc.Image)
 	}
 
-	if denyManagedService(w, held, svc.Name) {
+	if denyManagedService(w, svc.Name) {
 		return
 	}
 	// Load state early to access default_domain for auto-hostname generation
@@ -493,7 +506,8 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if held && h.denyRegistryMutation(ctx, w, st, -1, svc) {
+	if err := serviceConflict(st.Services, -1, svc); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	// Auto-detect port and volumes from image when requested
@@ -530,17 +544,8 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 				} else {
 					autoVolumes := h.autoVolumesForService(svc.Name, volumePaths)
 					if len(autoVolumes) > 0 {
+						// Compose creates bind directories only after mount admission.
 						svc.Volumes = autoVolumes
-						if held && h.denyRegistryMutation(ctx, w, st, -1, svc) {
-							return
-						}
-						for _, mount := range autoVolumes {
-							host, _, _ := strings.Cut(mount, ":")
-							if err := os.MkdirAll(host, 0700); err != nil {
-								http.Error(w, "create auto volume", 500)
-								return
-							}
-						}
 					}
 				}
 			}
@@ -591,22 +596,6 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		log.Printf("add service: Cloudflare DNS configured for %v", svc.Hostnames)
-	}
-
-	for _, existing := range st.Services {
-		if strings.EqualFold(existing.Name, svc.Name) {
-			http.Error(w, "service name already exists", http.StatusConflict)
-			return
-		}
-		// Check for hostname collisions
-		for _, existingHost := range existing.Hostnames {
-			for _, newHost := range svc.Hostnames {
-				if strings.EqualFold(existingHost, newHost) {
-					http.Error(w, fmt.Sprintf("hostname %q already used by service %q", newHost, existing.Name), http.StatusConflict)
-					return
-				}
-			}
-		}
 	}
 
 	st.Services = append(st.Services, svc)
@@ -691,13 +680,10 @@ func (h *Handler) handleGetService(w http.ResponseWriter, r *http.Request, name 
 }
 
 func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request, name string) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
-	if denyManagedService(w, held, name) {
+	if denyManagedService(w, name) {
 		return
 	}
 	ctx := r.Context()
@@ -729,7 +715,7 @@ func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request, na
 	updated.ID = st.Services[serviceIdx].ID
 	updated.LastDeploy = st.Services[serviceIdx].LastDeploy
 
-	if denyManagedService(w, held, updated.Name) {
+	if denyManagedService(w, updated.Name) {
 		return
 	}
 	// Validate required fields
@@ -753,20 +739,19 @@ func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request, na
 		return
 	}
 
-	if held {
-		if validate.ServiceName(updated.Name) != nil || validate.ImageName(updated.Image) != nil {
-			http.Error(w, "invalid service or image", http.StatusBadRequest)
+	if validate.ServiceName(updated.Name) != nil || validate.ImageName(updated.Image) != nil {
+		http.Error(w, "invalid service or image", http.StatusBadRequest)
+		return
+	}
+	for _, volume := range updated.Volumes {
+		if err := validate.VolumePath(volume); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		for _, volume := range updated.Volumes {
-			if err := validate.VolumePath(volume); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-		}
-		if h.denyRegistryMutation(ctx, w, st, serviceIdx, st.Services[serviceIdx]) || h.denyRegistryMutation(ctx, w, st, serviceIdx, updated) {
-			return
-		}
+	}
+	if err := serviceConflict(st.Services, serviceIdx, updated); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
 	}
 	st.Services[serviceIdx] = updated
 	if err := h.Store.Save(ctx, st); err != nil {
@@ -778,17 +763,14 @@ func (h *Handler) handleUpdateService(w http.ResponseWriter, r *http.Request, na
 }
 
 func (h *Handler) handlePurgeCache(w http.ResponseWriter, r *http.Request, name string) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if denyManagedService(w, held, name) {
+	if denyManagedService(w, name) {
 		return
 	}
 	ctx := r.Context()
@@ -801,9 +783,6 @@ func (h *Handler) handlePurgeCache(w http.ResponseWriter, r *http.Request, name 
 	var svc *state.Service
 	for i := range st.Services {
 		if strings.EqualFold(st.Services[i].Name, name) {
-			if held && h.denyRegistryMutation(ctx, w, st, i, st.Services[i]) {
-				return
-			}
 			svc = &st.Services[i]
 			break
 		}
@@ -825,7 +804,9 @@ func (h *Handler) handlePurgeCache(w http.ResponseWriter, r *http.Request, name 
 
 	var req purgeCacheRequest
 	if r.Body != nil {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil && err != io.EOF {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != io.EOF && (err != nil || decoder.Decode(new(any)) != io.EOF) {
 			http.Error(w, fmt.Sprintf("invalid JSON: %v", err), http.StatusBadRequest)
 			return
 		}
@@ -854,13 +835,10 @@ func (h *Handler) handlePurgeCache(w http.ResponseWriter, r *http.Request, name 
 }
 
 func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request, name string) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
-	if denyManagedService(w, held, name) {
+	if denyManagedService(w, name) {
 		return
 	}
 	ctx := r.Context()
@@ -873,11 +851,8 @@ func (h *Handler) handleDeleteService(w http.ResponseWriter, r *http.Request, na
 	// Find and remove the service
 	found := false
 	var newServices []state.Service
-	for i, svc := range st.Services {
+	for _, svc := range st.Services {
 		if strings.EqualFold(svc.Name, name) {
-			if held && h.denyRegistryMutation(ctx, w, st, i, svc) {
-				return
-			}
 			found = true
 			continue // skip this one
 		}
@@ -905,10 +880,7 @@ type deployRequest struct {
 }
 
 func (h *Handler) handleDeploy(w http.ResponseWriter, r *http.Request) {
-	held, ok := h.beginMutation(w)
-	if !ok {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
 	if r.Method != http.MethodPost {
@@ -919,17 +891,19 @@ func (h *Handler) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var req deployRequest
 	if r.Body != nil {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil && err != io.EOF {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != io.EOF && (err != nil || decoder.Decode(new(any)) != io.EOF) {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 	}
 
-	if denyManagedService(w, held, req.Service) {
+	if denyManagedService(w, req.Service) {
 		return
 	}
 	for _, name := range req.Services {
-		if denyManagedService(w, held, name) {
+		if denyManagedService(w, name) {
 			return
 		}
 	}
@@ -951,85 +925,21 @@ func (h *Handler) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate staging config from full state.
-	log.Printf("deploy: generating config")
-	out, err := generate.GenerateBaseFiles(ctx, st, h.GeneratedRoot)
+	names := req.Services
+	if len(names) == 0 && req.Service != "" {
+		names = []string{req.Service}
+	}
+	targets := make([]string, 0, len(names))
+	for _, name := range names {
+		targets = append(targets, sanitizeName(name))
+	}
+	runner, pullOutput, err := h.applyConfig(ctx, st, targets, timeout)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("generate: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	defer os.RemoveAll(out.StagingDir)
-	runner := docker.NewRunner(out.StagingDir)
-	targets := []string{}
-	if len(req.Services) > 0 {
-		for _, svc := range req.Services {
-			if svc == "" {
-				continue
-			}
-			targets = append(targets, sanitizeName(svc))
-		}
-	} else if req.Service != "" {
-		targets = append(targets, sanitizeName(req.Service))
-	}
-	log.Printf("deploy: targets=%v", targets)
-
-	log.Printf("deploy: docker pull start")
-	pullOutput := ""
-	if out, err := runner.Pull(ctx, targets...); err != nil {
-		if held && errors.Is(err, docker.ErrProtectedTarget) {
-			w.WriteHeader(http.StatusLocked)
+		if errors.Is(err, docker.ErrProtectedTarget) {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		log.Printf("deploy: docker pull failed: %v", err)
-		http.Error(w, fmt.Sprintf("docker pull: %v", err), http.StatusInternalServerError)
-		return
-	} else {
-		pullOutput = strings.TrimSpace(out)
-	}
-	log.Printf("deploy: docker pull complete")
-
-	// Backup current state and config before applying changes
-	ts := time.Now().UTC().Format("20060102-150405.000000000")
-	if err := h.backupState(ts); err != nil {
-		http.Error(w, fmt.Sprintf("backup state: %v", err), http.StatusInternalServerError)
-		return
-	}
-	if err := h.backupCurrentConfig(ts); err != nil {
-		http.Error(w, fmt.Sprintf("backup config: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	// Start containers
-	log.Printf("deploy: docker up start")
-	if _, err := runner.Up(ctx, targets...); err != nil {
-		if held && errors.Is(err, docker.ErrProtectedTarget) {
-			w.WriteHeader(http.StatusLocked)
-			return
-		}
-		http.Error(w, fmt.Sprintf("docker up: %v", err), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("deploy: docker up complete")
-
-	// Wait for services to become healthy
-	log.Printf("deploy: wait healthy start")
-	if err := runner.WaitHealthy(ctx, targets, timeout); err != nil {
-		// Health check failed - rollback to previous config
-		rollbackErr := h.rollbackFromBackup(ctx, ts)
-		if rollbackErr != nil {
-			http.Error(w, fmt.Sprintf("health check failed: %v; rollback also failed: %v", err, rollbackErr), http.StatusInternalServerError)
-			return
-		}
-		http.Error(w, fmt.Sprintf("health check failed, rolled back: %v", err), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("deploy: wait healthy complete")
-
-	// Health check passed - promote staging to current
-	log.Printf("deploy: promote staging")
-	if err := h.promote(out.StagingDir, ts); err != nil {
-		http.Error(w, fmt.Sprintf("promote staging: %v", err), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -1052,13 +962,6 @@ func (h *Handler) handleDeploy(w http.ResponseWriter, r *http.Request) {
 
 	cachePurge := purgeCacheForServices(ctx, st, deployed)
 
-	// Prune old backups
-	maxBackups := st.Settings.MaxBackups
-	if maxBackups == 0 {
-		maxBackups = 10
-	}
-	_ = h.pruneBackups(maxBackups)
-
 	resp := map[string]any{
 		"status": "deployed",
 		"time":   now.Format(time.RFC3339),
@@ -1075,9 +978,7 @@ func (h *Handler) handleDeploy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRollback(w http.ResponseWriter, r *http.Request) {
-	if !h.beginGlobalMutation(w) {
-		return
-	}
+	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 
 	if r.Method != http.MethodPost {
@@ -1091,28 +992,28 @@ func (h *Handler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	st, err := h.Store.Load(ctx)
+	if err != nil {
+		http.Error(w, "load registry", 500)
+		return
+	}
 	current := h.currentDir()
 	tmpBackup := filepath.Join(h.BackupsDir, "backup-"+time.Now().UTC().Format("20060102-150405.000000000")+"-current")
-	_ = os.RemoveAll(tmpBackup)
-	if _, err := os.Stat(current); err == nil {
-		_ = os.Rename(current, tmpBackup)
+	if err := os.Rename(current, tmpBackup); err != nil && !os.IsNotExist(err) {
+		http.Error(w, "preserve current config", 500)
+		return
 	}
 	if err := os.Rename(target, current); err != nil {
 		http.Error(w, fmt.Sprintf("restore backup: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	runner := docker.NewRunner(current)
-	if _, err := runner.Up(ctx); err != nil {
+	if _, err := generate.ManagedRunner(current, h.dataRoot(), st).Up(ctx); err != nil {
 		http.Error(w, fmt.Sprintf("docker up after rollback: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	stateBackup := h.latestStateBackup()
-	if stateBackup != "" && h.StatePath != "" {
-		_ = copyFile(stateBackup, h.StatePath)
-	}
-
+	// Roll back Compose only. Never overwrite the live registry or token scopes.
 	writeJSON(w, map[string]any{"status": "rolled_back", "from": filepath.Base(target)})
 }
 
@@ -1368,7 +1269,7 @@ func (h *Handler) promote(stagingDir, timestamp string) error {
 	return nil
 }
 
-func (h *Handler) backupState(timestamp string) error {
+func (h *Handler) backupState(ctx context.Context, timestamp string) error {
 	if h.StatePath == "" {
 		return nil
 	}
@@ -1376,6 +1277,9 @@ func (h *Handler) backupState(timestamp string) error {
 		return err
 	}
 	dst := filepath.Join(h.BackupsDir, "state-"+timestamp+".json")
+	if _, ok := h.Store.(*state.SQLiteStore); ok {
+		return backup.SnapshotSQLite(ctx, h.StatePath, dst)
+	}
 	return copyFile(h.StatePath, dst)
 }
 
@@ -1401,13 +1305,20 @@ func (h *Handler) rollbackFromBackup(ctx context.Context, timestamp string) erro
 	}
 
 	current := h.currentDir()
-	_ = os.RemoveAll(current)
-	if err := copyDir(backup, current); err != nil {
-		return fmt.Errorf("restore backup: %w", err)
+	st, err := h.Store.Load(ctx)
+	if err != nil {
+		return err
 	}
-
-	runner := docker.NewRunner(current)
-	if _, err := runner.Up(ctx); err != nil {
+	// A failed health check precedes promotion. Keep the original directory
+	// (and any relative mounts) in place whenever it still exists.
+	if _, err := os.Stat(current); os.IsNotExist(err) {
+		if err := copyDir(backup, current); err != nil {
+			return fmt.Errorf("restore backup: %w", err)
+		}
+	} else if err != nil {
+		return err
+	}
+	if _, err := generate.ManagedRunner(current, h.dataRoot(), st).Up(ctx); err != nil {
 		return fmt.Errorf("docker up after rollback: %w", err)
 	}
 	return nil
@@ -1434,55 +1345,59 @@ func copyDir(src, dst string) error {
 
 // applyConfig generates new config, starts specified containers, waits for health, and promotes staging.
 // If targets is empty, all services are started.
-func (h *Handler) applyConfig(ctx context.Context, st state.State, targets []string, timeout time.Duration) error {
+func (h *Handler) applyConfig(ctx context.Context, st state.State, targets []string, timeout time.Duration) (*docker.Runner, string, error) {
 	if err := docker.CheckTargets(targets); err != nil {
-		return err
+		return nil, "", err
 	}
 	out, err := generate.GenerateBaseFiles(ctx, st, h.GeneratedRoot)
 	if err != nil {
-		return fmt.Errorf("generate: %w", err)
+		return nil, "", fmt.Errorf("generate: %w", err)
 	}
 
-	defer os.RemoveAll(out.StagingDir)
-	runner := docker.NewRunner(out.StagingDir)
+	// Up can fail after a container has written into a relative bind.
+	// Only the pre-Up staging directory is safe to remove on error.
+	started := false
+	defer func() {
+		if !started {
+			_ = os.RemoveAll(out.StagingDir)
+		}
+	}()
+	runner := generate.ManagedRunner(out.StagingDir, h.dataRoot(), st)
 
 	log.Printf("applyConfig: docker pull start for %v", targets)
-	if _, err := runner.Pull(ctx, targets...); err != nil {
+	pullOutput, err := runner.Pull(ctx, targets...)
+	if err != nil {
 		log.Printf("applyConfig: docker pull failed: %v", err)
-		return fmt.Errorf("docker pull: %w", err)
+		return nil, "", fmt.Errorf("docker pull: %w", err)
 	}
 	log.Printf("applyConfig: docker pull complete")
 
 	ts := time.Now().UTC().Format("20060102-150405.000000000")
-	if err := h.backupState(ts); err != nil {
-		return fmt.Errorf("backup state: %w", err)
+	if err := h.backupState(ctx, ts); err != nil {
+		return nil, "", fmt.Errorf("backup state: %w", err)
 	}
 	if err := h.backupCurrentConfig(ts); err != nil {
-		return fmt.Errorf("backup config: %w", err)
+		return nil, "", fmt.Errorf("backup config: %w", err)
 	}
 
+	started = true
 	if _, err := runner.Up(ctx, targets...); err != nil {
-		return fmt.Errorf("docker up: %w", err)
+		return nil, "", fmt.Errorf("docker up: %w", err)
 	}
 
 	if err := runner.WaitHealthy(ctx, targets, timeout); err != nil {
 		if rbErr := h.rollbackFromBackup(ctx, ts); rbErr != nil {
-			return fmt.Errorf("health check failed: %v; rollback also failed: %v", err, rbErr)
+			return nil, "", fmt.Errorf("health check failed: %v; rollback also failed: %v", err, rbErr)
 		}
-		return fmt.Errorf("health check failed, rolled back: %w", err)
+		return nil, "", fmt.Errorf("health check failed, rolled back: %w", err)
 	}
 
 	if err := h.promote(out.StagingDir, ts); err != nil {
-		return fmt.Errorf("promote staging: %w", err)
+		return nil, "", fmt.Errorf("promote staging: %w", err)
 	}
 
-	maxBackups := st.Settings.MaxBackups
-	if maxBackups == 0 {
-		maxBackups = 10
-	}
-	_ = h.pruneBackups(maxBackups)
-
-	return nil
+	_ = h.pruneBackups(st.Settings.MaxBackups)
+	return runner, strings.TrimSpace(pullOutput), nil
 }
 
 // pruneBackups removes old backups keeping only the most recent maxKeep.
@@ -1547,24 +1462,6 @@ func (h *Handler) latestBackup() (string, error) {
 	}
 	sort.Strings(backups)
 	return backups[len(backups)-1], nil
-}
-
-func (h *Handler) latestStateBackup() string {
-	entries, err := os.ReadDir(h.BackupsDir)
-	if err != nil {
-		return ""
-	}
-	var states []string
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "state-") && strings.HasSuffix(e.Name(), ".json") {
-			states = append(states, filepath.Join(h.BackupsDir, e.Name()))
-		}
-	}
-	if len(states) == 0 {
-		return ""
-	}
-	sort.Strings(states)
-	return states[len(states)-1]
 }
 
 func (h *Handler) currentDir() string {
@@ -2596,13 +2493,9 @@ func hostMemoryUsage() (uint64, uint64, float64, error) {
 	return info.Total, info.Used, info.UsedPercent, nil
 }
 
-func denyManagedService(w http.ResponseWriter, held bool, name string) bool {
+func denyManagedService(w http.ResponseWriter, name string) bool {
 	if docker.ProtectedService(generate.ComposeServiceName(name)) {
-		if held {
-			w.WriteHeader(http.StatusLocked)
-			return true
-		}
-		http.Error(w, "keinemagie is managedCompose; use its lifecycle runner", http.StatusForbidden)
+		http.Error(w, "service is managed externally", http.StatusForbidden)
 		return true
 	}
 	return false

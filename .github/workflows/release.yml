@@ -31,8 +31,6 @@ jobs:
   release:
     needs: tests
     runs-on: macos-15
-    env:
-      CGO_ENABLED: '1'
     permissions:
       contents: write
     steps:

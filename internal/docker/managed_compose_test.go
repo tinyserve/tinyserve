@@ -36,6 +36,7 @@ func TestRunnerExplicitProtected(t *testing.T) {
 
 func TestRunnerOldRollbackAndDependencies(t *testing.T) {
 	fake := testdocker.Setup(t)
+	os.WriteFile(filepath.Join(fake, "ps"), []byte(`[{"Service":"db","State":"running"},{"Service":"other","State":"running"}]`), 0600)
 	t.Setenv("COMPOSE_REMOVE_ORPHANS", "true")
 	t.Setenv("COMPOSE_FILE", "untrusted.yml")
 	for _, legacy := range []bool{false, true} {
@@ -189,6 +190,7 @@ func TestSnapshotPreservesDependenciesAndLiterals(t *testing.T) {
 	var got, want any
 	json.Unmarshal(snapshot, &got)
 	json.Unmarshal([]byte(raw), &want)
+	delete(want.(map[string]any)["services"].(map[string]any), "keinemagie")
 	gotJSON, _ := json.Marshal(got)
 	wantJSON, _ := json.Marshal(want)
 	if string(gotJSON) != string(wantJSON) {
@@ -448,5 +450,31 @@ func TestOpaquePluginAmbiguityScopedToProtectedDriver(t *testing.T) {
 	}
 	if _, err := r.Up(context.Background(), "other"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMissingHealthTarget(t *testing.T) {
+	testdocker.Setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if NewRunner(t.TempDir()).WaitHealthy(ctx, []string{"missing"}, time.Minute) == nil {
+		t.Fatal("unrelated containers satisfied health check")
+	}
+}
+
+func TestSnapshotExcludesWriterVolumes(t *testing.T) {
+	fake := testdocker.Setup(t)
+	dir := t.TempDir()
+	config(t, dir, `{"name":"p","services":{"keinemagie":{"volumes":[{"type":"volume","source":"private"}]},"alias":{"volumes":[{"type":"volume","source":"private"}]},"other":{"volumes":[{"type":"volume","source":"public"}]}},"volumes":{"private":{"name":"opaque"},"public":{"name":"ok"}}}`)
+	if _, err := NewRunner(dir).Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(fake, "snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got composeConfig
+	if err := json.Unmarshal(b, &got); err != nil || len(got.Services) != 1 || len(got.Volumes) != 1 || got.Volumes["public"].Name != "ok" {
+		t.Fatalf("unsafe execution snapshot: %s", b)
 	}
 }

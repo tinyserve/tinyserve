@@ -57,7 +57,7 @@ func TestManagedComposeActualHandlersDeny(t *testing.T) {
 	if st.Services[0].Name != "keinemagie" || st.Services[0].LastDeploy != nil {
 		t.Fatal("denied request mutated service")
 	}
-	if err := h.applyConfig(context.Background(), st, []string{"keinemagie"}, time.Second); err == nil {
+	if _, _, err := h.applyConfig(context.Background(), st, []string{"keinemagie"}, time.Second); err == nil {
 		t.Fatal("apply allowed")
 	}
 	if testdocker.Calls(t, fake) != "" {
@@ -185,7 +185,7 @@ func TestManagedComposeAutomaticRollbackUsesGuard(t *testing.T) {
 
 func TestManagedComposeInvalidDeployDoesNotBecomeGlobal(t *testing.T) {
 	h, _, fake := lifecycleHandler(t)
-	for _, body := range []string{`{"services":[""]}`, `{"services":["--force-recreate"]}`, `{"service":"keinemagie"`, `not JSON`} {
+	for _, body := range []string{`{"services":[""]}`, `{"services":["--force-recreate"]}`, `{"service":"keinemagie"`, `not JSON`, `{} {"service":"keinemagie"}`, `{"servcie":"other"}`} {
 		w := httptest.NewRecorder()
 		h.handleDeploy(w, httptest.NewRequest("POST", "/deploy", strings.NewReader(body)))
 		if w.Code != 400 {
@@ -215,5 +215,82 @@ func TestManagedComposeRemoteRoutesDoNotStartApps(t *testing.T) {
 	}
 	if testdocker.Calls(t, fake) != "" {
 		t.Fatal("remote settings invoked Docker")
+	}
+}
+
+func TestAbsentExternalWriter(t *testing.T) {
+	for _, mode := range []string{"deploy", "manual", "automatic"} {
+		t.Run(mode, func(t *testing.T) {
+			h, dir, fake := lifecycleHandler(t)
+			st, _ := h.Store.Load(t.Context())
+			st.Services[0].Enabled = false
+			st.Services[0].Volumes = []string{filepath.Join(dir, "neutral") + ":/data", "shared:/db"}
+			if err := h.Store.Save(t.Context(), st); err != nil {
+				t.Fatal(err)
+			}
+			config := `{"name":"tinyserve","services":{"other":{},"alias":{"volumes":[{"type":"bind","source":"` + dir + `/neutral/sub"}]},"db":{"volumes":[{"type":"volume","source":"shared"}]}}}`
+			os.WriteFile(filepath.Join(fake, "config"), []byte(config), 0600)
+			ts := "20260101-000000"
+			backup := filepath.Join(h.BackupsDir, "backup-"+ts)
+			os.MkdirAll(backup, 0700)
+			os.WriteFile(filepath.Join(backup, "docker-compose.yml"), []byte("legacy"), 0600)
+			os.WriteFile(filepath.Join(h.BackupsDir, "state-"+ts+".json"), []byte("stale"), 0600)
+			w := httptest.NewRecorder()
+			switch mode {
+			case "manual":
+				h.handleRollback(w, httptest.NewRequest("POST", "/rollback", nil))
+			case "automatic":
+				if err := h.rollbackFromBackup(t.Context(), ts); err != nil {
+					t.Fatal(err)
+				}
+			case "deploy":
+				h.handleDeploy(w, httptest.NewRequest("POST", "/deploy", strings.NewReader("{}")))
+			}
+			calls := testdocker.Calls(t, fake)
+			if w.Code != 200 || !strings.Contains(calls, "up -d other\n") || strings.Contains(calls, "pull alias") {
+				t.Fatal(w.Body.String(), calls)
+			}
+			if b, _ := os.ReadFile(h.StatePath); string(b) != "{}" {
+				t.Fatal("registry overwritten")
+			}
+		})
+	}
+}
+
+func TestPartialUpKeepsData(t *testing.T) {
+	h, _, _ := lifecycleHandler(t)
+	t.Setenv("FAKE_PARTIAL_UP", "1")
+	st, _ := h.Store.Load(t.Context())
+	if _, _, err := h.applyConfig(t.Context(), st, []string{"other"}, time.Second); err == nil {
+		t.Fatal("expected up failure")
+	}
+	files, _ := filepath.Glob(filepath.Join(h.GeneratedRoot, ".staging-*", "written"))
+	if len(files) != 1 {
+		t.Fatal("deleted data from partial up")
+	}
+}
+
+func TestExternalRegistryIdentity(t *testing.T) {
+	h, _, fake := lifecycleHandler(t)
+	st, _ := h.Store.Load(t.Context())
+	st.Services[0].ID = "external-id"
+	st.Services[0].Hostnames = []string{"external.example.org"}
+	if err := h.Store.Save(t.Context(), st); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/services", `{"id":"external-id","name":"alias","image":"writer","internal_port":80}`},
+		{"PUT", "/services/other", `{"name":"other","image":"other","internal_port":80,"hostnames":["EXTERNAL.example.org"]}`},
+	} {
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux, NewBrowserAuthMiddleware(h.Store))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if w.Code != http.StatusConflict {
+			t.Errorf("%s returned %d", tc.path, w.Code)
+		}
+	}
+	if testdocker.Calls(t, fake) != "" {
+		t.Fatal("registry conflict reached Docker")
 	}
 }
