@@ -261,7 +261,7 @@ func TestEpochRequiresIndependentAnchor(t *testing.T) {
 func TestBrewFirstClient(t *testing.T) {
 	ops := os.Getenv("KM_OPS")
 	if ops == "" {
-		t.Skip("set KM_OPS to KeineMagie 25be906 ops directory")
+		t.Skip("set KM_OPS to KeineMagie df546b6 ops directory")
 	}
 	dir := t.TempDir()
 	t.Chdir(dir)

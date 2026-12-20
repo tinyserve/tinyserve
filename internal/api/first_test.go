@@ -59,7 +59,7 @@ func fixtureCommitment() map[string]any {
 			"policy2_first.py":     "6827384df7365a55607394449cb787a430609675d4a2e797cd3fb521f2be80c3",
 			"release_admission.py": "d302716b96a877c3e13930f30c63b1e2c61a22c48ec714f95e68ef8e8334b259",
 			"release_window.py":    "e84092fc48bfc1e6b0be63b29461198d32cb7560ea12182fcf7d21af218117b7",
-			"first_host.py":        "2c8f19e3545aebb2f7642c402aa991ea032cc53f45b61a675ceb6af04e1f11a0"},
+			"first_host.py":        "8d2136371fb03835bdac504c6ddc214c9c90efc9c0439a67082869f47663b58e"},
 		"binding": map[string]any{"subject": d("1"), "review": d("2"), "report": d("3"), "consent": d("4"), "expires": 4102444800,
 			"current": map[string]string{"inventory": d("5"), "writers": d("6"), "constraints": d("7"), "process": d("8")}},
 		"policy": map[string]string{"protocol": "first-policy2-restart-1", "source": strings.Repeat("b", 40), "image": "sha256:" + sum("image"), "only": sum("validator"), "predecessor": "2e132740446101887897eccc36d14d3750afd8cb", "denied": sum("prior")}}
@@ -307,7 +307,7 @@ func TestFirstDurability(t *testing.T) {
 func TestFirstClient(t *testing.T) {
 	ops := os.Getenv("KM_OPS")
 	if ops == "" {
-		t.Skip("set KM_OPS to 25be9069 ops directory")
+		t.Skip("set KM_OPS to df546b6 ops directory")
 	}
 	dir := commissionedDir(t)
 	t.Chdir(dir)
