@@ -66,6 +66,9 @@ registry entry and record stable, absolute data paths there. TinyServe cannot
 identify an unregistered, unrelated-looking mount while its container is absent.
 
 The old publication webhook is closed, including for unrestricted tokens.
+A local admin can opt an existing service into the [standard scoped webhook
+for a separate Compose project](docs/REMOTE.md#separate-compose-projects).
+This does not change shared startup, apply or rollback policy.
 Other services keep their bearer-authenticated deploy webhook. New token
 scopes survive restarts. Earlier databases did not store restrictions, so
 review and replace any older tokens that were meant to be scoped.

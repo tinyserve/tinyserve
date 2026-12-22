@@ -39,6 +39,50 @@ curl -X POST \
   https://api.example.com/webhook/deploy/myapp
 ```
 
+### Separate Compose projects
+
+For an **existing, enabled** registry entry, a trusted host admin can point
+only its deploy webhook at a separate, already commissioned project. Install
+`~/Library/Application Support/tinyserve/compose-projects/myapp/compose.yaml`
+(use the lowercase registry name in place of `myapp`). Example:
+
+```yaml
+name: independent
+services:
+  backend:
+    image: registry.example.com/myapp:stable
+    stop_grace_period: 1h
+```
+
+Use the existing project's exact name (`[a-z0-9][a-z0-9_-]*`, distinct from
+TinyServe's shared project), mounts, networks, labels and healthcheck. Compose
+can create missing resources; this is not an ownership or migration check.
+Use one YAML document, only `backend`, a literal image, no `include`, `extends`,
+`profiles` or `build`. Set a whole-second grace of at least 10 minutes, long
+enough for the app to drain on TERM. A timeout alone cannot guarantee a drain.
+
+Keep the directories and regular file private (0700/0600), not symlinks,
+not checked out from a repository or writable by deployed workloads. Keep
+all referenced inputs admin-controlled and unchanged during deployment.
+Compose runs in the file's directory with explicit `-f`, `--project-name`
+and `--env-file /dev/null`, not a generated directory or ambient override.
+Bind sources must already exist and resolve to canonical, symlink-free paths.
+
+Create a token with `tinyserve remote token create --name myapp-ci --service myapp`.
+Use the same POST and Bearer header above. Unrestricted and multi-service tokens
+are refused. Neither REST fields nor the webhook body select the project or image.
+After `config --format json`, TinyServe runs `pull backend` and then
+`up -d --no-deps --wait --timeout <grace-seconds> backend` under the lifecycle
+lock. The shared health `?timeout=` does not set stop grace. Allow enough time
+for the HTTP request. Without a healthcheck, `--wait` only checks running state.
+Failures return sanitized errors, never trigger rollback or fall back to shared
+apply. Inspect the project locally before retrying an interrupted request.
+
+Removing the file restores the previous webhook policy, including denial for
+protected services. This opt-in does **not** remove ordinary registry services
+from the shared stack or change existing startup, apply or rollback exclusions;
+never point two writers at the same data.
+
 ### Browser Auth (external)
 
 For human access to the dashboard. Options:

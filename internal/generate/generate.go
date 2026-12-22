@@ -396,6 +396,7 @@ func unique(in []string) []string {
 // container is absent and the selected bundle predates the external service.
 func ManagedRunner(dir, dataRoot string, st state.State) *docker.Runner {
 	r := docker.NewRunner(dir)
+	r.ProtectMount("bind", filepath.Join(dataRoot, "compose-projects"))
 	r.ProtectMount("bind", filepath.Join(dataRoot, "services", docker.ManagedComposeService))
 	for _, svc := range st.Services {
 		if !docker.ProtectedService(sanitizeName(svc.Name)) {

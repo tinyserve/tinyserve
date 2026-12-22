@@ -228,7 +228,7 @@ func TestAbsentExternalWriter(t *testing.T) {
 			if err := h.Store.Save(t.Context(), st); err != nil {
 				t.Fatal(err)
 			}
-			config := `{"name":"tinyserve","services":{"other":{},"alias":{"volumes":[{"type":"bind","source":"` + dir + `/neutral/sub"}]},"db":{"volumes":[{"type":"volume","source":"shared"}]}}}`
+			config := `{"name":"tinyserve","services":{"other":{},"alias":{"volumes":[{"type":"bind","source":"` + dir + `/neutral/sub"}]},"configwriter":{"volumes":[{"type":"bind","source":"` + dir + `/compose-projects/other"}]},"db":{"volumes":[{"type":"volume","source":"shared"}]}}}`
 			os.WriteFile(filepath.Join(fake, "config"), []byte(config), 0600)
 			ts := "20260101-000000"
 			backup := filepath.Join(h.BackupsDir, "backup-"+ts)

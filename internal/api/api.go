@@ -276,7 +276,16 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if denyManagedService(w, serviceName) {
+	if validate.ServiceName(serviceName) != nil {
+		http.Error(w, "invalid service name", http.StatusBadRequest)
+		return
+	}
+	project, err := docker.ProjectFile(h.dataRoot(), strings.ToLower(serviceName))
+	if err != nil {
+		http.Error(w, "invalid compose project path", http.StatusInternalServerError)
+		return
+	}
+	if project == "" && denyManagedService(w, serviceName) {
 		return
 	}
 	matchedToken, status, msg := h.requireWebhookToken(r)
@@ -285,7 +294,7 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !isTokenAllowedForService(matchedToken, serviceName) {
+	if !isTokenAllowedForService(matchedToken, serviceName) || (project != "" && len(matchedToken.Services) != 1) {
 		http.Error(w, "token not authorized for this service", http.StatusForbidden)
 		return
 	}
@@ -323,8 +332,13 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := sanitizeName(st.Services[serviceIdx].Name)
-	if _, _, err := h.applyConfig(ctx, st, []string{target}, timeout); err != nil {
+	if project != "" {
+		err = docker.DeployProject(ctx, project, st.Settings.ComposeProjectName)
+	} else {
+		target := sanitizeName(st.Services[serviceIdx].Name)
+		_, _, err = h.applyConfig(ctx, st, []string{target}, timeout)
+	}
+	if err != nil {
 		if errors.Is(err, docker.ErrProtectedTarget) {
 			w.WriteHeader(http.StatusForbidden)
 			return

@@ -40,6 +40,7 @@ func CheckTargets(names []string) error {
 }
 
 type composeService struct {
+	StopGrace     string                     `json:"stop_grace_period"`
 	Profiles      []string                   `json:"profiles"`
 	ContainerName string                     `json:"container_name"`
 	DependsOn     map[string]json.RawMessage `json:"depends_on"`

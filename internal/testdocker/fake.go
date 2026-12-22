@@ -24,6 +24,11 @@ case "$*" in
   cat "$FAKE_DOCKER_ROOT/mounts" ;;
  *"ps --format json"*) if [ -f "$FAKE_DOCKER_ROOT/ps" ]; then cat "$FAKE_DOCKER_ROOT/ps"; exit; fi; printf '%s\n' '[{"Service":"keinemagie","State":"exited","Health":"unhealthy"},{"Service":"other","State":"running"},{"Service":"traefik","State":"running"}]' ;;
  *" up "*|*" pull "*)
+  if [ -n "$FAKE_PROJECT_DIR" ]; then
+   [ "$PWD" -ef "$FAKE_PROJECT_DIR" ] && [ -z "$COMPOSE_REMOVE_ORPHANS$COMPOSE_FILE" ] || exit 92
+   case " $* " in *" $FAKE_PROJECT_FAIL "*) echo private-diagnostic >&2; exit 1;; esac
+   exit 0
+  fi
   case " $* " in *" up "*) if [ "$FAKE_PARTIAL_UP" = 1 ]; then touch written; exit 1; fi;; esac
   case " $* " in *" --env-file /dev/null "*) ;; *) exit 93;; esac
   if [ -n "$FAKE_RETARGET_LINK" ]; then rm "$FAKE_RETARGET_LINK"; ln -s "$FAKE_RETARGET_DEST" "$FAKE_RETARGET_LINK"; fi
