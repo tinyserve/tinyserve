@@ -96,6 +96,14 @@ func DeployProject(ctx context.Context, file, shared string) error {
 	if _, err := run("pull", "backend"); err != nil {
 		return errors.New("compose pull failed")
 	}
+	// After admission the client may disappear during TERM. Let Compose finish
+	// the replacement under the same lock rather than orphaning a stopped app.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), grace+5*time.Minute)
+	defer cancel()
 	if _, err := run("up", "-d", "--no-deps", "--wait", "--timeout", strconv.Itoa(int(grace/time.Second)), "backend"); err != nil {
 		return errors.New("compose up failed")
 	}

@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tinyserve/internal/auth"
 	"tinyserve/internal/state"
@@ -80,6 +82,36 @@ func TestComposeProjectWebhook(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestComposeProjectDisconnect(t *testing.T) {
+	h, _, fake, token := projectFixture(t, "other")
+	t.Setenv("FAKE_WAIT_UP", "1")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequest("POST", "/webhook/deploy/other", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); h.HandleWebhookDeploy(w, req) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(testdocker.Calls(t, fake), " up -d ") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if _, err := os.Stat(filepath.Join(fake, "completed")); err != nil || w.Code != 200 {
+		t.Fatalf("deployment interrupted: %v, %d", err, w.Code)
+	}
+	st, err := h.Store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range st.Services {
+		if s.Name == "other" && s.LastDeploy == nil {
+			t.Fatal("missing deployment timestamp")
+		}
 	}
 }
 

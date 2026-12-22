@@ -26,6 +26,7 @@ case "$*" in
  *" up "*|*" pull "*)
   if [ -n "$FAKE_PROJECT_DIR" ]; then
    [ "$PWD" -ef "$FAKE_PROJECT_DIR" ] && [ -z "$COMPOSE_REMOVE_ORPHANS$COMPOSE_FILE" ] || exit 92
+   case " $* " in *" up "*) if [ "$FAKE_WAIT_UP" = 1 ]; then sleep 0.3; touch "$FAKE_DOCKER_ROOT/completed"; fi;; esac
    case " $* " in *" $FAKE_PROJECT_FAIL "*) echo private-diagnostic >&2; exit 1;; esac
    exit 0
   fi

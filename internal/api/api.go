@@ -334,6 +334,11 @@ func (h *Handler) HandleWebhookDeploy(w http.ResponseWriter, r *http.Request) {
 
 	if project != "" {
 		err = docker.DeployProject(ctx, project, st.Settings.ComposeProjectName)
+		if err == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+		}
 	} else {
 		target := sanitizeName(st.Services[serviceIdx].Name)
 		_, _, err = h.applyConfig(ctx, st, []string{target}, timeout)
