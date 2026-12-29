@@ -380,6 +380,7 @@ type addServiceRequest struct {
 	Healthcheck  *state.ServiceHealthcheck `json:"healthcheck,omitempty"`
 	Resources    state.ServiceResources    `json:"resources"`
 	Enabled      *bool                     `json:"enabled,omitempty"`
+	AllowCaching bool                      `json:"allow_caching,omitempty"`
 	Cloudflare   bool                      `json:"cloudflare,omitempty"` // If true, setup DNS for auto-generated hostname
 	AutoVolumes  bool                      `json:"auto_volumes,omitempty"`
 }
@@ -435,6 +436,7 @@ func (h *Handler) handleAddService(w http.ResponseWriter, r *http.Request) {
 		Entrypoint:   payload.Entrypoint,
 		Healthcheck:  payload.Healthcheck,
 		Resources:    payload.Resources,
+		AllowCaching: payload.AllowCaching,
 	}
 	if payload.Enabled != nil {
 		svc.Enabled = *payload.Enabled

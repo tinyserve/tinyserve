@@ -103,7 +103,7 @@ commands:
        [--cloudflare-api-token T] [--default-domain D] [--tunnel-name N] [--account-id ID] [--skip-cloudflare]
   service add --image [--name N] [--port P] [--hostname h] [--env K=V] [--env-file .env]
                [--mem MB] [--volume host:container] [--healthcheck "CMD ..."] [--command "ARG ..."]
-               [--auto-volumes | --no-auto-volumes]
+               [--auto-volumes | --no-auto-volumes] [--allow-caching]
                [--cloudflare] [--deploy] [--timeout SEC]
                example: tinyserve service add --name statik-cms --image ghcr.io/ptmt/statik:latest --port 3000
                         --command "run -- --root-path /github/workspace --cms"
@@ -342,7 +342,8 @@ func cmdServiceAdd(args []string) error {
 		"resources": map[string]any{
 			"memory_limit_mb": opts.Memory,
 		},
-		"cloudflare": opts.Cloudflare,
+		"cloudflare":    opts.Cloudflare,
+		"allow_caching": opts.AllowCaching,
 	}
 	if opts.Healthcheck != "" {
 		payload["healthcheck"] = map[string]any{
@@ -596,19 +597,20 @@ func cmdServiceEdit(args []string) error {
 }
 
 type addOptions struct {
-	Name        string
-	Image       string
-	Port        int
-	Hostnames   []string
-	Env         map[string]string
-	Volumes     []string
-	AutoVolumes bool
-	Healthcheck string
-	Command     string
-	Memory      int
-	Cloudflare  bool
-	Deploy      bool
-	Timeout     int
+	Name         string
+	Image        string
+	Port         int
+	Hostnames    []string
+	Env          map[string]string
+	Volumes      []string
+	AutoVolumes  bool
+	Healthcheck  string
+	Command      string
+	Memory       int
+	Cloudflare   bool
+	Deploy       bool
+	Timeout      int
+	AllowCaching bool
 }
 
 func parseServiceAdd(args []string) (addOptions, error) {
@@ -689,6 +691,8 @@ func parseServiceAdd(args []string) (addOptions, error) {
 			opts.AutoVolumes = true
 		case "--no-auto-volumes":
 			opts.AutoVolumes = false
+		case "--allow-caching":
+			opts.AllowCaching = true
 		case "--healthcheck":
 			i++
 			if i >= len(args) {

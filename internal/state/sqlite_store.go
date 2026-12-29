@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 const schema = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS services (
 	memory_limit_mb INTEGER DEFAULT 0,
 	enabled INTEGER NOT NULL DEFAULT 0,
 	last_deploy TEXT,
-	status TEXT
+	status TEXT,
+	allow_caching INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_services_name ON services(name);
@@ -165,6 +166,18 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("add token scopes: %w", err)
 		}
 	}
+	if version < 7 {
+		// v7: per-service opt-out of forced no-cache headers
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('services') WHERE name = 'allow_caching'`).Scan(&exists); err != nil {
+			return fmt.Errorf("inspect services: %w", err)
+		}
+		if exists == 0 {
+			if _, err := tx.Exec(`ALTER TABLE services ADD COLUMN allow_caching INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("add allow_caching: %w", err)
+			}
+		}
+	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO schema_version (version) VALUES (?)`, schemaVersion); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -253,7 +266,7 @@ func (s *SQLiteStore) Load(ctx context.Context) (State, error) {
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, type, image, internal_port, hostnames, env, volumes,
-		       command, entrypoint, healthcheck, memory_limit_mb, enabled, last_deploy, status
+		       command, entrypoint, healthcheck, memory_limit_mb, enabled, last_deploy, status, allow_caching
 		FROM services
 	`)
 	if err != nil {
@@ -269,7 +282,7 @@ func (s *SQLiteStore) Load(ctx context.Context) (State, error) {
 		if err := rows.Scan(
 			&svc.ID, &svc.Name, &svc.Type, &svc.Image, &svc.InternalPort,
 			&hostnames, &env, &volumes, &command, &entrypoint, &healthcheck,
-			&svc.Resources.MemoryLimitMB, &enabled, &lastDeploy, &status,
+			&svc.Resources.MemoryLimitMB, &enabled, &lastDeploy, &status, &svc.AllowCaching,
 		); err != nil {
 			return State{}, fmt.Errorf("scan service: %w", err)
 		}
@@ -472,8 +485,8 @@ func (s *SQLiteStore) Save(ctx context.Context, st State) error {
 
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO services (id, name, type, image, internal_port, hostnames, env, volumes,
-			                      command, entrypoint, healthcheck, memory_limit_mb, enabled, last_deploy, status)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			                      command, entrypoint, healthcheck, memory_limit_mb, enabled, last_deploy, status, allow_caching)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				name = excluded.name,
 				type = excluded.type,
@@ -488,11 +501,12 @@ func (s *SQLiteStore) Save(ctx context.Context, st State) error {
 				memory_limit_mb = excluded.memory_limit_mb,
 				enabled = excluded.enabled,
 				last_deploy = excluded.last_deploy,
-				status = excluded.status
+				status = excluded.status,
+				allow_caching = excluded.allow_caching
 		`,
 			svc.ID, svc.Name, svc.Type, svc.Image, svc.InternalPort,
 			string(hostnames), string(env), string(volumes), string(command), string(entrypoint), string(healthcheck),
-			svc.Resources.MemoryLimitMB, enabled, lastDeploy, nullString(svc.Status),
+			svc.Resources.MemoryLimitMB, enabled, lastDeploy, nullString(svc.Status), svc.AllowCaching,
 		)
 		if err != nil {
 			return fmt.Errorf("upsert service %s: %w", svc.Name, err)

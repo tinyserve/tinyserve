@@ -280,7 +280,8 @@ func TestSQLiteStore(t *testing.T) {
 			IntervalSeconds: 30,
 			Retries:         3,
 		},
-		Resources: ServiceResources{MemoryLimitMB: 512},
+		Resources:    ServiceResources{MemoryLimitMB: 512},
+		AllowCaching: true,
 	})
 
 	if err := store.Save(ctx, s); err != nil {
@@ -291,6 +292,9 @@ func TestSQLiteStore(t *testing.T) {
 	reloaded, err := store.Load(ctx)
 	if err != nil {
 		t.Fatalf("Load() after Save() error = %v", err)
+	}
+	if !reloaded.Services[0].AllowCaching {
+		t.Error("Load() did not restore allow_caching")
 	}
 	if reloaded.Settings.DefaultDomain != "test.example.com" {
 		t.Error("Load() did not restore DefaultDomain")
@@ -329,6 +333,44 @@ func TestSQLiteStore(t *testing.T) {
 	}
 	if svc.Resources.MemoryLimitMB != 512 {
 		t.Error("Load() did not restore resources")
+	}
+}
+
+func TestSQLiteStoreMigratesV6Services(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	ctx := context.Background()
+	store, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewState()
+	s.Services = []Service{{ID: "old", Name: "old", Type: ServiceTypeRegistryImage, Image: "nginx", InternalPort: 80, Enabled: true}}
+	if err := store.Save(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	// Rewind the database to the v6 layout.
+	for _, q := range []string{`ALTER TABLE services DROP COLUMN allow_caching`, `DELETE FROM schema_version`, `INSERT INTO schema_version (version) VALUES (6)`} {
+		if _, err := store.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Close()
+
+	store, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	got, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Services) != 1 || got.Services[0].Image != "nginx" || got.Services[0].AllowCaching {
+		t.Fatalf("migrated services = %+v", got.Services)
+	}
+	got.Services[0].AllowCaching = true
+	if err := store.Save(ctx, got); err != nil {
+		t.Fatal(err)
 	}
 }
 

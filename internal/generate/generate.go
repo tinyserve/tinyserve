@@ -274,15 +274,20 @@ func buildTraefikLabels(name string, svc state.Service, defaultDomain string) []
 		hosts = []string{fmt.Sprintf("%s.%s", name, defaultDomain)}
 	}
 	middleware := fmt.Sprintf("%s-nocache", name)
-	labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Cache-Control=no-store, no-cache, must-revalidate, max-age=0", middleware))
-	labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Pragma=no-cache", middleware))
-	labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Expires=0", middleware))
+	// Traefik replaces the service's own headers here, so opted-in services skip it.
+	if !svc.AllowCaching {
+		labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Cache-Control=no-store, no-cache, must-revalidate, max-age=0", middleware))
+		labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Pragma=no-cache", middleware))
+		labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.headers.customResponseHeaders.Expires=0", middleware))
+	}
 	for i, h := range hosts {
 		routerName := fmt.Sprintf("%s-%d", name, i)
 		labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.rule=Host(`%s`)", routerName, h))
 		labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.entrypoints=web", routerName))
 		labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.service=%s", routerName, name))
-		labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.middlewares=%s", routerName, middleware))
+		if !svc.AllowCaching {
+			labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.middlewares=%s", routerName, middleware))
+		}
 	}
 	if svc.InternalPort > 0 {
 		labels = append(labels, fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port=%d", name, svc.InternalPort))

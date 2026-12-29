@@ -96,6 +96,7 @@ func TestHandleAddService(t *testing.T) {
 		"hostnames":     []string{"testapp.example.com"},
 		"command":       []string{"run", "--", "--cms"},
 		"entrypoint":    []string{"/bin/statik"},
+		"allow_caching": true,
 	}
 	body, _ := json.Marshal(payload)
 
@@ -119,6 +120,9 @@ func TestHandleAddService(t *testing.T) {
 	}
 	if svc["id"] == nil || svc["id"] == "" {
 		t.Error("service should have an ID")
+	}
+	if svc["allow_caching"] != true {
+		t.Errorf("service allow_caching = %v, want true", svc["allow_caching"])
 	}
 	command, ok := svc["command"].([]any)
 	if !ok || len(command) != 3 {

@@ -224,6 +224,26 @@ func TestBuildTraefikLabels(t *testing.T) {
 	}
 }
 
+func TestBuildTraefikLabelsCaching(t *testing.T) {
+	svc := state.Service{Name: "myapp", InternalPort: 8080, Hostnames: []string{"myapp.example.com"}, Enabled: true}
+
+	forced := strings.Join(buildTraefikLabels("myapp", svc, ""), "\n")
+	for _, want := range []string{"myapp-nocache.headers.customResponseHeaders.Cache-Control=no-store", "routers.myapp-0.middlewares=myapp-nocache"} {
+		if !strings.Contains(forced, want) {
+			t.Errorf("default labels missing %q in %s", want, forced)
+		}
+	}
+
+	svc.AllowCaching = true
+	allowed := strings.Join(buildTraefikLabels("myapp", svc, ""), "\n")
+	if strings.Contains(allowed, "middlewares") || strings.Contains(allowed, "Cache-Control") {
+		t.Errorf("allow_caching still rewrites headers: %s", allowed)
+	}
+	if !strings.Contains(allowed, "routers.myapp-0.rule=Host(`myapp.example.com`)") {
+		t.Errorf("allow_caching lost routing: %s", allowed)
+	}
+}
+
 func TestBuildTraefikLabelsDisabled(t *testing.T) {
 	svc := state.Service{
 		Name:    "disabled-app",

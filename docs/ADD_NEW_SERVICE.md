@@ -195,6 +195,24 @@ Example: Change from fixed tag to `latest` for webhook deploys:
 }
 ```
 
+## Browser caching
+
+By default the proxy replaces every response's cache headers with `no-store`, so
+browsers download everything again on each visit. If the service sends correct
+`Cache-Control` headers itself (including `no-store` on private responses), pass
+its headers through with `--allow-caching` on `service add`, or add this field
+with `service edit` and redeploy:
+
+```json
+"allow_caching": true
+```
+
+With this on, Cloudflare also sees the service's own headers and may cache
+static file types unless the response is marked `private` or `no-store`.
+
+This affects only labels TinyServe generates. For externally managed Compose
+projects, remove the `<name>-nocache` middleware labels from their own file.
+
 ## Full config example
 
 ```json
